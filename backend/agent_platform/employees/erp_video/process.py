@@ -32,7 +32,7 @@ def _failure(exc):
 
 
 async def process_items(ctx):
-    row = await ctx.run_step("video.pick", {"requirement_id": ctx.input.get("requirement_id")})
+    row = await ctx.run_step("erp_video.pick", {"requirement_id": ctx.input.get("requirement_id")})
     if not row:
         return {"item_state": "BLOCKED", "reason": "摄影需求不存在或不在待处理状态"}
     task = _task(row)
@@ -76,6 +76,6 @@ def register(manager):
             await ctx.wait(request_id)
         return {"claimed": len(pairs), "done": len(pairs)}
 
-    manager.register("video.pick", pick)
-    manager.register("video.item", item)
-    manager.register("video.process", process)
+    manager.register("erp_video.pick", pick)
+    manager.register("erp_video.item", item)
+    manager.register("erp_video.process", process)

@@ -91,4 +91,4 @@ def register(manager):
             raise RuntimeError("；".join(errors)[:1000])
         return {"checked": len(rows), "delivered": delivered, "blocked": blocked, "failed": failed}
 
-    manager.register("video.report", report)
+    manager.register("erp_video.report", report)

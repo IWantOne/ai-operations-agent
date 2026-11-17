@@ -13,5 +13,5 @@ def register(manager):
     register_report(manager)
     video_pipeline.register(manager)
     manager.register_action("generate_video", dispatch)
-    manager.register_detail("video.pull", detail, "cases")
-    manager.register_detail("video.process", detail, "cases")
+    manager.register_detail("erp_video.pull", detail, "cases")
+    manager.register_detail("erp_video.process", detail, "cases")

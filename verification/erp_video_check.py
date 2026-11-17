@@ -59,10 +59,10 @@ def main():
     load_employee_tasks(manager)
 
     tasks = store.all("SELECT name,handler,employee_key FROM task_info WHERE employee_key='erp_video'")
-    assert {t["handler"] for t in tasks} == {"video.pull", "video.process"}, tasks
-    spec = manager.details.get("video.pull")
+    assert {t["handler"] for t in tasks} == {"erp_video.pull", "erp_video.process"}, tasks
+    spec = manager.details.get("erp_video.pull")
     assert spec and spec.kind == "cases", manager.details
-    first_task = store.one("SELECT * FROM task_info WHERE handler='video.pull'")
+    first_task = store.one("SELECT * FROM task_info WHERE handler='erp_video.pull'")
     view = spec.provider(manager, first_task)
     assert view["kind"] == "cases" and view["title"] and view["columns"] and "status" in view, view
     assert view.get("row_action", {}).get("name") == "generate_video", view.get("row_action")
@@ -95,11 +95,11 @@ def main():
     # 拉取：重复编号、状态已变的行只丢该条；重复拉取不新增记录。
     erp = FakeErp()
     client.build = lambda _manager: erp
-    result = run(manager, "video.pull")
+    result = run(manager, "erp_video.pull")
     assert result == {"total": 1, "added": 1, "kept": 0, "reset": 0, "skipped": 0}, result
     assert len(erp.requests) == 2, erp.requests
     assert store.one("SELECT status,asin,site FROM erp_video_requirement")["status"] == "PENDING"
-    assert run(manager, "video.pull")["added"] == 0
+    assert run(manager, "erp_video.pull")["added"] == 0
 
     # 条目重试/next_at 归 workqueue：settle WAITING 后未到期不领，到期才领。
     item_id = enqueue_item(manager, "erp_video", "1", {"requirement_id": "1"})
@@ -110,9 +110,9 @@ def main():
     assert len(claim_items(manager, "erp_video")) == 1
 
     # 明细能把 video.process 的请求按 requirement_id 对回需求，而不是恒显示“待生成”。
-    process_task = store.one("SELECT * FROM task_info WHERE handler='video.process'")
+    process_task = store.one("SELECT * FROM task_info WHERE handler='erp_video.process'")
     request_id = manager.submit(process_task["id"], input_data={"requirement_id": "1"})
-    detail_view = manager.details["video.process"].provider(manager, process_task)
+    detail_view = manager.details["erp_video.process"].provider(manager, process_task)
     matched = next(row for row in detail_view["rows"] if row["requirement_id"] == "1")
     assert matched["runs"] and matched["runs"][0]["status"] == "PENDING", matched
     assert matched["runs"][0]["execution_id"] is None, matched
@@ -124,7 +124,7 @@ def main():
         "video_ratio": "16:9", "store_sid": "", "store_name": "", "fingerprint": "", "status": "PENDING",
         "reason": "", "video_url": "", "storage_key": "", "evidence": "", "reopen_count": 0,
         "pulled_at": 0, "delivered_at": None, "updated_at": 0})
-    result = run(manager, "video.report")
+    result = run(manager, "erp_video.report")
     assert result == {"checked": 2, "delivered": 0, "blocked": 1, "failed": 0}, result
     assert store.one("SELECT status,reason FROM erp_video_requirement WHERE requirement_id='9'")["status"] == "BLOCKED"
 
@@ -145,7 +145,7 @@ def main():
         return {"applied": True}
 
     client.upload, client.complete = upload, complete
-    result = run(manager, "video.report")
+    result = run(manager, "erp_video.report")
     assert result["delivered"] == 1, result
     saved = store.one("SELECT status,video_url,storage_key FROM erp_video_requirement WHERE requirement_id='1'")
     assert saved == {"status": "DELIVERED", "video_url": "https://example.test/1.mp4", "storage_key": "key-1"}, saved
@@ -155,7 +155,7 @@ def main():
     row_delivered = store.one("SELECT delivered_at FROM erp_video_requirement WHERE requirement_id='1'")
     assert row_delivered["delivered_at"]
     client.pending = lambda _client, _max_pages: [row("1")]
-    assert run(manager, "video.pull")["reset"] == 1
+    assert run(manager, "erp_video.pull")["reset"] == 1
     fresh = store.one("SELECT status,reason,video_url,storage_key FROM erp_video_requirement "
                       "WHERE requirement_id='1'")
     assert fresh == {"status": "PENDING", "reason": "", "video_url": "", "storage_key": ""}, fresh

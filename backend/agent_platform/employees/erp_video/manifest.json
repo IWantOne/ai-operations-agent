@@ -8,7 +8,7 @@
     {
       "name": "摄影需求拉取",
       "task_key": "erp_video.pull",
-      "handler": "video.pull",
+      "handler": "erp_video.pull",
       "input": {
         "max_pages": 100,
         "reopen_limit": 5
@@ -24,7 +24,7 @@
     {
       "name": "摄影处理",
       "task_key": "erp_video.process",
-      "handler": "video.process",
+      "handler": "erp_video.process",
       "input": {},
       "timeout_seconds": 7200,
       "resume_enabled": true,

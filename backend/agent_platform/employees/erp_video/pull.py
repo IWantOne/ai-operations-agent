@@ -57,4 +57,4 @@ def register(manager):
         return {"total": len(rows), "added": added, "kept": kept,
                 "reset": reset, "skipped": skipped}
 
-    manager.register("video.pull", pull, restart_safe=True)
+    manager.register("erp_video.pull", pull, restart_safe=True)

@@ -91,7 +91,7 @@ def main():
         FakeClient.build, FakeClient.pending, FakeClient.fingerprint)
     try:
         pull.register(manager)
-        result = asyncio.run(manager.jobs["video.pull"](Ctx()))
+        result = asyncio.run(manager.jobs["erp_video.pull"](Ctx()))
     finally:
         client.build, client.pending, client.fingerprint = original
 
