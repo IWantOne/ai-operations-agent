@@ -1,4 +1,4 @@
-﻿"""鐢熸垚娴佺▼锛氱敵璇蜂竴娆＄獥鍙ｏ紝鎸夐『搴忚皟鐢ㄦ楠わ紝鍐欐鏌ョ偣锛屽け璐ュ嵆鍋溿€?
+"""鐢熸垚娴佺▼锛氱敵璇蜂竴娆＄獥鍙ｏ紝鎸夐『搴忚皟鐢ㄦ楠わ紝鍐欐鏌ョ偣锛屽け璐ュ嵆鍋溿€?
 鍚屼竴 ASIN+搴楅摵+瑙嗛绫诲瀷浣跨敤鍚屼竴涓ǔ瀹氬伐浣滅洰褰曪紱鎵ц閲嶅惎鎴栬嚜鍔ㄩ噸璇曚笉浼氫涪鎺夊凡鍑虹殑棣栧抚銆?绐楀彛鍙湪杩欓噷鐢宠涓€娆★紝鍚庣画姝ラ澶嶇敤鍚屼竴涓?shop_id锛涗笟鍔℃楠や笉瑙ｆ瀽 sid銆佷笉鑷繁寮€绐椼€?"""
 from . import artifacts, ledger, preflight
 from .steps import s1_evidence, s2_storyboard, s3_frames, s4_submit, s5_clips, s6_package, s7_report
@@ -42,11 +42,17 @@ async def generate(manager, ctx):
         return {"ok": True, "video": task.get("videoUrl", "")}
 
     ledger.ensure(manager.store)
+    storyboard = artifacts.task_dir(task["task_id"]) / "storyboard.json"
     skip = start
+    if skip >= 2 and not storyboard.is_file():
+        # 断点指向的九镜脚本已不在工作目录：从商品页证据重新生成，不在缺文件的步骤上硬跑。
+        task.pop("storyboard", None)
+        skip = 0
     if start < 3:
         # 閲嶈瘯/閲嶅惎鏃跺伐浣滅洰褰曢噷宸叉湁涔濋暅鑴氭湰锛氱洿鎺ヨˉ棣栧抚锛屼笉鍐嶉噸澶嶈鍟嗗搧椤靛拰鍐欏垎闀溿€?        if (artifacts.task_dir(task["task_id"]) / "storyboard.json").is_file():
-            task["storyboard"] = "storyboard.json"
-            skip = 2
+            if storyboard.is_file():
+                task["storyboard"] = "storyboard.json"
+                skip = 2
 
     try:
         preflight.check(manager, skip)

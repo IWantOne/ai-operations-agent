@@ -47,6 +47,10 @@ class ExecutionContext:
     def resumable(self):
         return bool(self.__row["resume_enabled"])
 
+    @property
+    def task_id(self):
+        return int(self.__row["task_id"])
+
     def save_progress(self, value):
         if not self.__row["resume_enabled"]:
             raise ValueError("Checkpoint continuation is not enabled for this execution")

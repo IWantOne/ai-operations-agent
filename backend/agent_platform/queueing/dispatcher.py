@@ -82,20 +82,22 @@ class Dispatcher:
                         continue
                     now = s.clock()
                     eid = row["execution_id"]
-                    if row["kind"] == "task.run":
+                    if row["kind"] in {"task.run", "work_item.run"} and not eid:
                         task = store.one("SELECT * FROM task_info WHERE id=?", (row["task_id"],))
                         eid = store.insert("execution_info", {
                             "task_id": task["id"], "request_id": row["id"], "status": "RUNNING",
                             "run_input": row["run_input"], "runtime_data": "{}",
                             "resume_data": json.dumps(inputs.get("_resume_data", {})),
                             "started_at": now, "timer_started_at": now,
-                            "timeout_seconds": json.loads(row["policy"])["task_timeout_seconds"],
+                            "timeout_seconds": (task["timeout_seconds"] if row["kind"] == "work_item.run"
+                                                else json.loads(row["policy"])["task_timeout_seconds"]),
                             "resume_enabled": task["resume_enabled"],
                         })
                     aid = store.insert("work_attempt", {"request_id": row["id"], "executor": row["kind"],
                                        "status": "RUNNING", "execution_id": eid, "started_at": now})
                     store.update("work_request", row["id"], status="RUNNING", dispatched_at=now,
-                                 last_attempt_id=aid, last_execution_id=eid if row["kind"] == "task.run" else None,
+                                 last_attempt_id=aid,
+                                 last_execution_id=eid if row["kind"] in {"task.run", "work_item.run"} else None,
                                  wait_reason=None, version=row["version"]+1)
                     lease_id = None
                     if row["kind"] == "ziniao.acquire" and error is None:
