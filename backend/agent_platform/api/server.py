@@ -13,12 +13,16 @@ from ..employees import list_employees, manage, visible_tasks
 from ..logs import read_logs, query_logs
 from ..logs.errors import exception_details
 from ..logs.writer import LogWriter
+from ..executions import status as execution_status
 from ..skills import load as load_skill
+from ..tasks.details import validate as validate_detail
 from .state import object_value, task_facts
 from ..queueing.connections import register_connections, seal_input
+from ..queueing.history import work_page
+from ..resources import directory
 
 DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
-ACTIONS = {"run", "retry_case", "enable", "disable", "pause", "resume", "cancel", "continue", "shutdown"}
+ACTIONS = {"run", "enable", "disable", "pause", "resume", "cancel", "continue", "shutdown"}
 MANAGEMENT = {"create_employee", "edit_employee", "delete_employee", "create_task", "edit_task", "delete_task"}
 
 
@@ -29,11 +33,54 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
     frontend_dir = Path(frontend_dir).resolve()
     panel = {"browser_label": browser_label, "can_shutdown": shutdown_event is not None, "token": token}
 
+    def task_shop(task):
+        """The shop a task is about, resolved from its sid; never guessed from store names.
+
+        Fixed tasks carry sid in their input; per-run tasks (video.generate) carry it in
+        the latest request, so both are considered before giving up.
+        """
+        def sid_of(values):
+            return values.get("sid") or (values.get("task") or {}).get("sid")
+
+        try:
+            inputs = object_value(task.get("input_data"))
+        except (TypeError, ValueError):
+            inputs = {}
+        sid = sid_of(inputs)
+        if not sid:
+            latest = manager.store.one(
+                "SELECT run_input FROM work_request WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                (task["id"],))
+            if latest:
+                sid = sid_of(object_value(latest["run_input"]))
+        if not sid:
+            return inputs.get("shop_id") or None
+        try:
+            return directory.account_for(manager.store, sid)
+        except (ValueError, KeyError, TypeError):
+            return None
+
     async def snapshot():
         state = manager.snapshot()
         state["tasks"] = visible_tasks(manager, state["tasks"])
         for task in state["tasks"]:
             task["board_column"], task["status_label"] = task_facts(task, state)
+            spec = manager.details.get(task["handler"])
+            task["detail"] = spec.kind if spec else None
+            task["shop_id"] = task_shop(task)
+        # 对外只暴露统一状态码；细状态留在 raw_status 供控制和日志使用。
+        for row in state["executions"]:
+            row["raw_status"] = row["status"]
+            row["status"] = execution_status.task(row["status"])
+        for row in state["requests"]:
+            row["raw_status"] = row["status"]
+            row["status"] = execution_status.task(row["status"])
+        for row in state["leases"]:
+            row["raw_status"] = row["status"]
+            row["status"] = execution_status.window(row["status"])
+        for row in state["resources"]:
+            row["raw_status"] = row["status"]
+            row["status"] = execution_status.window(row["status"])
         return {**state, "connection": connections.summary() if connections else None, "panel": panel, "employees": list_employees(manager), "handlers": sorted(manager.jobs)}
 
     async def skills():
@@ -56,6 +103,17 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
             return {"retry": manager.retry_settings.save(values)}
         if name == "save_queue_settings":
             return {"queue": manager.queue_settings.save(values)}
+        if name == "save_scheduler_settings":
+            settings = manager.scheduler.settings
+            was_auto = settings.read()["auto"]
+            result = settings.save(values)
+            # 从“停”切回“开”时，先把停机期间错过的触发记成错过，避免恢复瞬间集中补跑。
+            if result["auto"] and not was_auto:
+                manager.scheduler.skip_missed()
+            return {"scheduler": result}
+        if name == "save_window_settings":
+            from ..settings.windows import WindowSettings
+            return {"windows": WindowSettings(manager.store).save(values)}
         if name == "save_tool_settings":
             return {"tools": manager.tool_settings.save(values)}
         if name == "save_integration":
@@ -83,22 +141,12 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
             return
         if name in MANAGEMENT:
             return manage(manager, name, values)
+        # 台账行上的业务动作由员工登记，接口只负责转交。
+        if name in manager.actions:
+            return manager.actions[name](manager, values)
         if name not in ACTIONS or name == "shutdown":
             raise ValueError("操作不可用")
         identity = int(values["id"])
-        if name == "retry_case":
-            case = manager.store.one("SELECT * FROM feedback_case WHERE id=?", (identity,))
-            if case is None:
-                raise ValueError("差评记录不存在")
-            if case["status"] not in {"MANUAL", "NEW"}:
-                raise ValueError("只有需人工或待处理的差评可以重试")
-            task_id = int(values.get("task_id") or 0)
-            task = manager.store.one("SELECT * FROM task_info WHERE id=?", (task_id,))
-            if task is None or task["handler"] != "feedback.process":
-                raise ValueError("没有找到差评处理任务")
-            manager.store.update("feedback_case", identity, status="NEW", reason="", updated_at=manager.clock())
-            return {"request_id": manager.submit(task_id, operation_key=values["operation_key"],
-                                                 input_data={"case_id": identity, "limit": 1})}
         if name in {"run", "enable", "disable", "continue"}:
             if name == "continue":
                 execution = manager.store.one("SELECT task_id FROM execution_info WHERE id=?", (identity,))
@@ -171,13 +219,23 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
                     task_id = parse_qs(url.query).get("task_id")
                     if not task_id:
                         raise ValueError("需要 task_id")
-                    task = manager.store.one("SELECT id,employee_key FROM task_info WHERE id=?", (int(task_id[-1]),))
+                    task = manager.store.one("SELECT id,handler FROM task_info WHERE id=?", (int(task_id[-1]),))
                     if task is None:
                         raise ValueError("任务不存在")
-                    provider = manager.details.get(task["employee_key"])
-                    if provider is None:
+                    spec = manager.details.get(task["handler"])
+                    if spec is None:
                         return self.json(200, {"detail": None})
-                    return self.json(200, {"detail": provider(manager, task)})
+                    detail = spec.provider(manager, task)
+                    if not isinstance(detail, dict) or detail.get("kind") != spec.kind:
+                        raise ValueError(
+                            f"任务 {task['handler']} 的明细类型与登记不一致：{spec.kind}")
+                    return self.json(200, {"detail": validate_detail(detail, spec.kind)})
+                if url.path == "/api/work":
+                    query = {key: values[-1] for key, values in parse_qs(url.query).items()}
+                    options = {key: query[key] for key in
+                               ("kind", "status", "task_id", "execution_id", "page", "page_size")
+                               if key in query}
+                    return self.json(200, work_page(manager.store, **options))
                 if url.path == "/api/logs/query":
                     query = {key: values[-1] for key, values in parse_qs(url.query).items()}
                     options = {key: query[key] for key in ("source", "level", "category", "module", "event_type", "provider", "q", "call_id") if key in query}

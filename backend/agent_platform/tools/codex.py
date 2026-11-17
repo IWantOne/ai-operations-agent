@@ -38,6 +38,11 @@ def _preview(text):
     return text[:PREVIEW_LIMIT], True
 
 
+def failure_reason(returncode, stderr, stdout):
+    """codex 导致的停止统一给一句结论；原始 stderr/退出码仍留在证据里。"""
+    return "codex有问题"
+
+
 async def run_codex(settings, prompt, cwd=None, timeout=600):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("codex 需要非空的 prompt")
@@ -51,14 +56,14 @@ async def run_codex(settings, prompt, cwd=None, timeout=600):
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
     except asyncio.TimeoutError as exc:
         await _kill(process)
-        raise TimeoutError(f"codex 调用超过 {timeout} 秒，已停止进程树") from exc
+        raise TimeoutError("codex有问题") from exc
     out, out_cut = _preview(stdout.decode("utf-8", errors="replace"))
     err, err_cut = _preview(stderr.decode("utf-8", errors="replace"))
     result = {"returncode": process.returncode, "stdout": out, "stderr": err,
               "stdout_truncated": out_cut, "stderr_truncated": err_cut}
     if process.returncode != 0:
         # 非零退出不包装成成功；原始证据挂在异常上，ToolRegistry 会写 tool_call_log。
-        failure = RuntimeError(f"codex 退出码 {process.returncode}：{err or out or '对端未提供更具体原因'}")
+        failure = RuntimeError(failure_reason(process.returncode, err, out))
         failure.returncode = process.returncode
         failure.stdout = out
         failure.stderr = err

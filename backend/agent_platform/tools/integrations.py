@@ -10,6 +10,12 @@ from ..connectors.integrations import ApiClient, McpClient
 
 
 def build_api(manager, provider):
+    if provider == "lingxing":
+        from .lingxing import build_client as build_lingxing
+        client = build_lingxing(manager)
+        if getattr(client, "auth", "") == "mcp":
+            raise ValueError("领星当前使用 MCP 传输，api.request 不可用；请用 mcp.call 或切换为 API")
+        return client
     settings = manager.integration_settings.read(provider)
     timeout = manager.timing_settings.read()["integration_timeout_seconds"]
     return ApiClient(settings, timeout, provider)
@@ -27,6 +33,9 @@ async def probe(manager, provider):
     if provider == "effiseller":
         from .effiseller import probe as erp_probe
         return await erp_probe(manager)
+    if provider == "lingxing":
+        from .lingxing import probe as lingxing_probe
+        return await lingxing_probe(manager)
     if public["transport"] == "mcp":
         async with build_mcp(manager, provider) as client:
             tools = await client.list_tools()

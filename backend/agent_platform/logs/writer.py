@@ -10,7 +10,7 @@
 """
 from .catalog import EVENTS
 
-LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+LEVELS = ("INFO", "WARNING", "ERROR")
 LOG_TABLES = tuple(sorted({table for table, _ in EVENTS}))
 
 

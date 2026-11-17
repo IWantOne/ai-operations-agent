@@ -49,7 +49,7 @@ async function save() {
           <input v-model.number="maxRetries" type="number" min="1" max="100" step="1" required :disabled="!enabled" aria-describedby="retry-count-help" />
         </label>
         <p id="retry-count-help" class="ap-muted">不含首次执行。{{ enabled ? `所有父子操作合计最多自动重试 ${Number(maxRetries)} 次。` : '关闭时，任务失败后不会自动重试。' }}</p>
-        <p class="ap-muted">整个任务仅在执行器明确声明 restart_safe 时允许重跑；未声明安全性的操作默认不重试。失败后的等待间隔在“时间与停止策略”中配置，仅重新执行已声明可安全重做的操作。超时、取消或资源状态不明时不会自动重试。</p>
+        <p class="ap-muted">整个任务仅在执行器明确声明 restart_safe 时允许重跑；未声明安全性的操作默认不重试。失败后按指数退避等待（基础间隔、最长间隔在“时间与停止策略”中配置），只重新执行已声明可安全重做的操作。超时、取消或资源状态不明时不会自动重试。</p>
         <p class="ap-muted">保存后立即用于新提交的任务，已提交任务保留原有重试次数。配置和已使用次数在服务重启后保留。</p>
         <div><button type="submit" class="ap-btn primary">{{ busy ? '保存中…' : '保存配置' }}</button></div>
       </fieldset>

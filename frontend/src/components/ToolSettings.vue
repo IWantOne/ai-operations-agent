@@ -15,10 +15,10 @@ const integrations = state.value.settings?.integrations || {};
 const forms = reactive({});
 const open = reactive({ codex: false });
 for (const [key, value] of Object.entries(integrations)) {
-  forms[key] = { ...value, app_secret: "", busy: false, message: "", failed: false };
+  forms[key] = { ...value, app_secret: "", mcp_key: "", busy: false, message: "", failed: false };
   open[key] = false;
 }
-const authLabels = { token: "先换 token 再带 Bearer", headers: "App ID／Secret 放请求头", none: "不带认证" };
+const authLabels = { token: "先换 token 再带 Bearer", headers: "App ID／Secret 放请求头", none: "不带认证", lingxing: "App ID／Secret 签名（领星 OpenAPI）" };
 
 async function post(payload) {
   return request("action", {
@@ -54,8 +54,10 @@ async function saveIntegration(key) {
     await post({ action: "save_integration", provider: key,
                  transport: form.transport, base_url: form.base_url, app_id: form.app_id,
                  app_secret: form.app_secret, token_path: form.token_path,
-                 token_field: form.token_field, mcp_command: form.mcp_command });
+                 token_field: form.token_field, mcp_url: form.mcp_url,
+                 mcp_key: form.mcp_key, mcp_command: form.mcp_command });
     form.app_secret = "";
+    form.mcp_key = "";
     form.message = "配置已保存，下次调用立即生效。";
     await refresh();
   } catch (e) {
@@ -77,6 +79,8 @@ async function testIntegration(key) {
     if (result.transport === "mcp") {
       form.message = `MCP 可用：${result.tools ?? 0} 个工具` +
         (Array.isArray(result.names) && result.names.length ? `（${result.names.join("、")}）` : "");
+    } else if (result.sellers !== undefined) {
+      form.message = `连接成功：可访问店铺 ${result.sellers ?? "未提供"} 家`;
     } else if (result.stores !== undefined) {
       form.message = `连接成功：可访问店铺 ${result.stores ?? "未提供"} 家` +
         (Array.isArray(result.api_types) ? `（${result.api_types.join("、")}）` : "");
@@ -129,6 +133,7 @@ async function testIntegration(key) {
          @click="open[key] = !open[key]" @keydown.enter.prevent="open[key] = !open[key]">
       <div><h2>{{ form.label }}</h2>
         <p v-if="key === 'effiseller'">Amazon 原生 API 通道：店铺查询与 SP-API／Ads 请求透传。</p>
+        <p v-else-if="key === 'lingxing'">领星：FBA 补价优先按同商户同站点查 Listing 常规售价；有 OpenAPI 用 API，只有 MCP 就选 MCP（填 MCP 地址与 Key）。</p>
         <p v-else>外部应用接入，业务通过 <code>api.request</code> 或 <code>mcp.call</code> 使用。</p>
       </div>
       <span class="ap-badge">{{ form.secret_set ? '已配置凭据' : '未配置' }}</span>
@@ -139,7 +144,7 @@ async function testIntegration(key) {
         <label v-if="form.transports.length > 1">传输方式
           <select v-model="form.transport">
             <option value="api">API（HTTP）</option>
-            <option value="mcp">MCP（stdio）</option>
+            <option value="mcp">{{ form.mcp_mode === 'http' ? 'MCP（HTTP）' : 'MCP（stdio）' }}</option>
           </select>
         </label>
         <template v-if="form.transport === 'api'">
@@ -163,7 +168,16 @@ async function testIntegration(key) {
           </template>
         </template>
         <template v-else>
-          <label>启动命令
+          <template v-if="form.mcp_mode === 'http'">
+            <label>MCP 地址
+              <input v-model="form.mcp_url" placeholder="https://openmcp.lingxing.com/mcp-servers/lingxing-mcp" />
+            </label>
+            <label>MCP Key
+              <input v-model="form.mcp_key" type="password" autocomplete="new-password"
+                     :placeholder="form.mcp_key_set ? '已保存；留空表示不修改' : 'X-Mcp-Key'" />
+            </label>
+          </template>
+          <label v-else>启动命令
             <input v-model="form.mcp_command" placeholder='"C:\\path\\node.exe" server.js' />
           </label>
         </template>

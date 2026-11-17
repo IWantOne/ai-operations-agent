@@ -1,0 +1,9 @@
+{
+  "employee": {
+    "key": "video",
+    "name": "摄影生成链路",
+    "description": "仅供 employees/erp_video 注册生成步骤，不是独立员工。",
+    "removed": true
+  },
+  "tasks": []
+}

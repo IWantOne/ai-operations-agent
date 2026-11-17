@@ -9,18 +9,38 @@ def by_order(manager, sid, marketplace_id, order_id):
         (sid, marketplace_id, order_id))
 
 
+def by_id(manager, case_id):
+    return manager.store.one("SELECT * FROM feedback_case WHERE id=?", (int(case_id),))
+
+
 def touch(manager, case_id, external_id, now):
     manager.store.update("feedback_case", case_id, updated_at=now, external_id=external_id)
 
 
 def insert_case(manager, record, now):
     return manager.store.insert("feedback_case", {
-        **record, "status": "NEW", "reason": "", "created_at": now, "updated_at": now})
+        **record, "status": "NEW", "step": "APPLY",
+        "reason": "", "created_at": now, "updated_at": now})
 
 
 def new_cases(manager, limit):
     return manager.store.all(
         "SELECT * FROM feedback_case WHERE status='NEW' ORDER BY id LIMIT ?", (int(limit),))
+
+
+def report_cases(manager, limit):
+    """已处理完、只差回传智易飞的条目。"""
+    return manager.store.all(
+        "SELECT * FROM feedback_case WHERE step='REPORT' ORDER BY id LIMIT ?", (int(limit),))
+
+
+def set_step(manager, case_id, step):
+    manager.store.update("feedback_case", int(case_id), step=step, updated_at=time.time())
+
+
+def new_case(manager, case_id):
+    return manager.store.one(
+        "SELECT * FROM feedback_case WHERE id=? AND status='NEW'", (int(case_id),))
 
 
 def set_execution(manager, case_id, execution_id):
@@ -32,10 +52,18 @@ def update_case(manager, case_id, **changes):
     manager.store.update("feedback_case", case_id, **changes)
 
 
+def requeue(manager, case_id):
+    """把需人工或待处理的差评放回待处理；之前的原因清空，处理批次保留。"""
+    manager.store.update("feedback_case", int(case_id), status="NEW", step="APPLY",
+                         reason="", updated_at=time.time())
+
+
 def mark(manager, case_id, status, reason, evidence):
     now = time.time()
     case = manager.store.one("SELECT execution_id FROM feedback_case WHERE id=?", (case_id,))
-    manager.store.update("feedback_case", case_id, status=status, reason=reason,
+    step = "REPORT" if status in {"SUBMITTED", "REMOVED"} else "DONE"
+    manager.store.update("feedback_case", case_id, status=status, step=step,
+                         reason=reason,
                          evidence=json.dumps(evidence, ensure_ascii=False), updated_at=now)
     # 每次处理都记一个批次，日志按 execution_id 关联，明细下可查处理历史。
     manager.store.insert("feedback_case_run", {
@@ -43,21 +71,9 @@ def mark(manager, case_id, status, reason, evidence):
         "status": status, "reason": reason, "at": now})
 
 
-def reportable(manager, limit=20):
-    return manager.store.all(
-        "SELECT * FROM feedback_case WHERE status IN ('SUBMITTED','REMOVED') "
-        "AND reported_at IS NULL ORDER BY id LIMIT ?", (int(limit),))
-
-
-def mark_reported(manager, case_id, ok, body, now):
-    manager.store.update("feedback_case", case_id,
-                         reported_at=now if ok else None,
-                         report_error="" if ok else str(body)[:500])
-
-
 def detail_rows(manager, limit):
     return manager.store.all(
-        "SELECT id,sid,store_name,marketplace_id,order_id,rating,status,reason,execution_id,case_ref,updated_at "
+        "SELECT id,sid,store_name,marketplace_id,order_id,rating,status,step,reason,execution_id,case_ref,updated_at "
         "FROM feedback_case ORDER BY id DESC LIMIT ?", (int(limit),))
 
 

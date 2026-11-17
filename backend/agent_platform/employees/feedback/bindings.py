@@ -1,17 +1,8 @@
-"""差评的店铺映射：ERP 的 sid → 紫鸟账号（店铺池里的 browserId）。"""
-import json
-from pathlib import Path
+"""差评页面地址：站点 → Seller Central 反馈页。
 
-from ...resources.market import host_for
-
-ROOT = Path(__file__).resolve().parents[4]
-BINDINGS = ROOT / "deploy" / "store-bindings.json"
-
-
-def load_bindings():
-    if not BINDINGS.is_file():
-        return {}
-    return {str(row["sid"]): row for row in json.loads(BINDINGS.read_text(encoding="utf-8"))}
+店铺 sid 到紫鸟账号的映射属于紫鸟模块（resources/directory.py），业务不在这里解析。
+"""
+from ...tools.sellercentral import host_for
 
 
 def url_for(marketplace_id):

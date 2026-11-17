@@ -1,10 +1,10 @@
 <script setup>
-import { computed, inject, onMounted, ref } from "vue";
+import { inject, onMounted, ref } from "vue";
 import { object, request } from "../api/platform";
 
 const props = defineProps({ action: String, record: Object });
 const emit = defineEmits(["close", "saved"]);
-const { state, refresh, accountOverview, accountLoading, accountError, loadAccounts } = inject("workbench");
+const { state, refresh } = inject("workbench");
 const row = props.record;
 const isEmployee = props.action.endsWith("_employee");
 const deleting = props.action.startsWith("delete");
@@ -12,16 +12,13 @@ const creating = props.action.startsWith("create");
 const heading = (deleting ? "删除" : creating ? "新增" : "编辑") + (isEmployee ? "员工" : "任务");
 const dialog = ref(null), saving = ref(false), error = ref("");
 const name = ref(row.name || ""), description = ref(row.description || "");
-const initialInputs = {...object(row.input_data)};
-const shopId = ref(String(initialInputs.shop_id ?? ""));
-delete initialInputs.shop_id;
-const shops = computed(() => accountOverview.value?.shops || []);
-const handler = ref(row.handler || ""), inputs = ref(JSON.stringify(initialInputs, null, 2));
+const inputs = ref(JSON.stringify({ ...object(row.input_data) }, null, 2));
+const handler = ref(row.handler || "");
 const advanced = ref(false);
 const timeout = ref(row.timeout_seconds ?? state.value.settings?.runtime?.timing?.task_timeout_seconds ?? 3600), resume = ref(Boolean(row.resume_enabled));
 const plans = ref((object(row.sync_data).schedules || []).map(p => ({...p})));
 const handlers = state.value.handlers || [];
-onMounted(() => { dialog.value.showModal(); if (!isEmployee && !deleting) loadAccounts(); });
+onMounted(() => { dialog.value.showModal(); });
 
 async function submit() {
   if (saving.value) return;
@@ -38,13 +35,16 @@ async function submit() {
         try { params = JSON.parse(inputs.value || "{}"); }
         catch { throw new Error("任务参数请填写有效的 JSON 对象。"); }
         if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("任务参数必须是对象。");
-        delete params.shop_id;
-        if (shopId.value) params.shop_id = shopId.value;
         if (new Set(plans.value.map(p => p.key.trim())).size !== plans.value.length)
           throw new Error("每个定时计划的名称须不同。");
         Object.assign(values, {name:name.value.trim(), handler:handler.value, input_data:params,
           timeout_seconds:timeout.value, resume_enabled:resume.value,
-          schedules:plans.value.map(p => ({...p, key:p.key.trim()}))});
+          schedules:plans.value.map(p => {
+            const plan = {...p, key:p.key.trim()};
+            if (!plan.cron || !String(plan.cron).trim()) delete plan.cron;
+            else plan.cron = String(plan.cron).trim();
+            return plan;
+          })});
       }
     }
     if (!deleting && !name.value.trim()) throw new Error("请填写名称。");
@@ -67,15 +67,6 @@ async function submit() {
         <label>{{ isEmployee ? "员工名称" : "任务名称" }}<input v-model="name" required autofocus /></label>
         <label v-if="isEmployee">职责说明<textarea v-model="description" rows="3" /></label>
         <template v-else>
-          <label>关联店铺
-            <select v-model="shopId">
-              <option value="">不关联店铺</option>
-              <option v-if="shopId && !shops.some(s => String(s.id) === shopId)" :value="shopId">{{ shopId }}（当前账户未返回）</option>
-              <option v-for="shop in shops" :key="shop.id" :value="String(shop.id)">{{ shop.name }} · {{ shop.id }}</option>
-            </select>
-          </label>
-          <p v-if="accountLoading" class="hint" role="status">正在读取可关联店铺…</p>
-          <p v-if="accountError" class="error" role="alert">{{ accountError }} <button type="button" class="ap-link" @click="loadAccounts(true)">重新读取店铺</button></p>
           <label>执行函数
             <select v-model="handler">
               <option value="">暂不绑定</option>
@@ -88,15 +79,17 @@ async function submit() {
             <summary>高级运行设置</summary>
             <div class="advanced-fields">
           <label>任务参数（JSON）<textarea v-model="inputs" rows="3" spellcheck="false" /></label>
-          <p class="hint">店铺由上方「关联店铺」设置，保存时写入 shop_id。</p>
+          <p class="hint">店铺由任务输入里的 sid 决定，页面按 sid 解析出的紫鸟账号关联，不再单独填写 shop_id。</p>
           <label>运行上限（秒）<input v-model.number="timeout" type="number" min="1" step="1" required /></label>
           <label class="check"><input type="checkbox" v-model="resume" />启用断点续跑</label>
           </div></details>
           <div class="plan-title"><strong>定时计划</strong><button class="ap-link" type="button" @click="plans.push({key:'',interval_seconds:300})">添加计划</button></div>
+          <p class="hint">每个计划二选一：按间隔（秒）重复，或填 5 段 cron「分 时 日 月 周」（例如工作日九点 <code>0 9 * * 1-5</code>、每周一 8:30 <code>30 8 * * 1</code>）。填了 cron 就忽略间隔。</p>
           <div v-for="(plan,i) in plans" :key="i" class="plan">
             <label>计划名称<input v-model="plan.key" required /></label>
-            <label>间隔（秒）<input v-model.number="plan.interval_seconds" type="number" min="1" step="1" required /></label>
+            <label>间隔（秒）<input v-model.number="plan.interval_seconds" type="number" min="1" step="1" :disabled="!!plan.cron" :required="!plan.cron" /></label>
             <button class="ap-link" type="button" @click="plans.splice(i,1)">移除</button>
+            <label class="plan-cron">cron 表达式（可选）<input v-model="plan.cron" placeholder="0 9 * * 1-5" spellcheck="false" /></label>
           </div>
         </template>
       </template>
@@ -120,6 +113,8 @@ input:not([type=checkbox]),textarea,select {box-sizing:border-box;width:100%;bor
 textarea {resize:vertical}
 .check,.buttons,.plan-title {display:flex;align-items:center;gap:8px}
 .buttons {justify-content:flex-end}.plan-title {justify-content:space-between}.plan {display:grid;grid-template-columns:1fr 1fr auto;align-items:end;gap:8px}
+.plan-cron {grid-column:1/-1}
+code {font-size:11px;background:var(--ap-bg);padding:1px 4px;border-radius:3px}
 .hint {font-size:12px;color:var(--ap-muted)}.error {color:var(--ap-red)}.question {line-height:1.6}
 #agent-console-demo .submit {background:var(--ap-accent);color:var(--ap-panel)}#agent-console-demo .danger {background:var(--ap-red)}
 </style>

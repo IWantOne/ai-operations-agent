@@ -71,9 +71,7 @@ class Dispatcher:
                     if row["execution_id"] in s.pause_requests:
                         continue
                     if not s.pool.eligible(row["execution_id"], shop, capacity["windows"]):
-                        resource = store.one("SELECT error_message FROM resource_info WHERE shop_id=?", (shop,))
-                        reason = (resource or {}).get("error_message") or "等待店铺互斥或可用窗口容量"
-                        store.update("work_request", row["id"], wait_reason=reason)
+                        store.update("work_request", row["id"], wait_reason="WINDOW")
                         continue
             except Exception as exc:
                 error = exc

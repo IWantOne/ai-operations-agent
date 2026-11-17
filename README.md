@@ -1,6 +1,6 @@
 # Agent 工作台
 
-Python 后端负责业务、任务调度和资源管理。Vue 前端按设计包的 `Demo/员工工作台-demo.html` 展示员工、进度看板、紫鸟资源和配置。
+Python 后端负责业务、任务调度和资源管理。Vue 前端按设计包的 `Demo/员工工作台-demo.html` 展示员工、进度看板、紫鸟资源和配置。整体边界见 [整体设计](docs/architecture.md)。
 
 ## 启动
 
@@ -15,6 +15,12 @@ Python 后端负责业务、任务调度和资源管理。Vue 前端按设计包
 前端端口可通过 `-FrontendPort 5174` 指定。重启时沿用上次的前后端端口参数；默认双击使用前端 5173 和配置中的后端端口。
 
 开发 Vue 页面时，在 `frontend/` 执行 `npm ci` 和 `npm run dev`。在 `backend/` 执行 `python -m agent_platform serve` 启动 API。开发服务器将 `/api` 转发至后端 8765 端口。
+
+## 摄影生成
+
+摄影需求明细的“生成视频”按钮按需求提交一次生成任务。整条链路只在入口调用一次 `ctx.window_for(sid)` 申请紫鸟窗口，s1/s4/s5 复用返回的 `shop_id`；任何步骤或脚本不得自行开窗、不得把 sid 当紫鸟 store-id 使用（规则见 `AGENTS.md` 与 `docs/window-lifecycle.md`）。
+
+前置依赖：`codex-cli`（内置图像生成）、`ffmpeg`。首次部署执行 `.\deploy\install-ffmpeg.ps1`，二进制落在 `deploy/bin/ffmpeg`（已在 `.gitignore` 中）；也可用 `FFMPEG_PATH` / `FFPROBE_PATH` 指定。生成前会先检查这些依赖，缺一项就停在原地，不先调用图像或视频生成。失败按阶段记入执行错误；启用了断点续跑的任务可在详情里“从业务进度续跑”。
 
 ## 一期：统一执行控制
 
@@ -66,7 +72,7 @@ backend/agent_platform/
 
 没有部署配置文件：数据库默认 `database/sqlite/unified.sqlite3`、端口默认 8765、状态目录默认 `data/`，都可用启动参数覆盖（`--db`、`--port`）。使用 PostgreSQL 需安装 `python -m pip install -e ".[postgres]"`，用 `--db` 传连接串并设置 `AGENT_PLATFORM_DATABASE_URL`；该适配器尚未实连验证。
 
-统一重试设置保存在 `queue.retry`，字段为 `enabled`、`total_retries`。默认关闭。任务从头重跑必须明确声明 `restart_safe=True`，工具重试也须声明安全；未声明默认不重放。开窗重试必须有明确未产生副作用的声明，并核验窗口确实未打开。关闭或检查结果不明时保留原始错误供核验。
+统一重试设置保存在 `queue.retry`，字段为 `enabled`、`total_retries`，默认开启 3 次。任务从头重跑必须明确声明 `restart_safe=True`，工具重试也须声明安全；未声明默认不重放。只有失败的根请求会进入重试，按指数退避排期：`retry_delay_seconds × 2^(已重试次数-1)`，不超过 `retry_max_delay_seconds`；两个间隔都在“配置 → 时间与停止策略”中调整，提交时冻结。开窗重试必须有明确未产生副作用的声明，并核验窗口确实未打开。关闭或检查结果不明时保留原始错误供核验。
 
 清理/核验使用关联原执行的独立有限控制预算，不重跑业务。根预算、重试间隔和任务时限在提交时冻结；子操作继承根策略。窗口占用时长在获得窗口时冻结。连接超时用于下一次调用，停止策略在收尾开始时读取。所有运营时间配置集中在 `settings/timing.py`，包括本机端口检测与探测超时。
 
@@ -76,7 +82,7 @@ backend/agent_platform/
 
 ```python
 async def work(ctx):
-    lease = await ctx.window(ctx.input["shop_id"])
+    lease = await ctx.window_for(ctx.input["sid"])
     result = await ctx.tool("registered_tool", window=lease["window_ref"])
     await ctx.release(lease["id"])
     return {"completed": True, "result": result}
@@ -90,6 +96,10 @@ async def work(ctx):
 
 “日志”使用普通列表，支持时间、模块、级别、类别、执行 ID 和原文查询，数据库分页。展开查看原始内容、异常类型、异常链和完整堆栈。UNKNOWN 仅为资源诊断筛选元数据和内部保护状态，不能替换或再包装异常。
 
+页面右上角“自动任务：开/停”控制定时触发。停用只跳过定时提交，手动运行和已有执行不受影响；重新开启时不会集中补跑停机期间错过的触发。
+
+`/api/state` 只返回当前活动和每个任务/店铺的最近一条，历史请求按需走 `/api/work` 分页，业务明细走 `/api/details`。页面状态快照不再携带全量历史。
+
 任务详情和紫鸟资源页显示统一请求、每次尝试、父尝试关联、重试已用/剩余数以及实际错误；控制命令显示提交与确认情况。外部操作先返回操作 ID，页面查询 `/api/operations/{id}` 取得实际结果，不把等待响应当成执行结果。
 
 脚本输出边读取边写入 `runtime_log`：每段最多 16 KiB，stdout/stderr 各最多保留 64 KiB 返回预览，携带截断标志、总字节数和调用 ID。日志可以还原原始字节，取消或强杀前已提交的记录仍保留。参见 [日志规范](docs/logging-spec.md)。
@@ -101,8 +111,16 @@ async def work(ctx):
 npm run build
 ```
 
+摄影生成链路的离线校验（不打开紫鸟、不调用 Codex）：
+
+```powershell
+python verification/window_boundary_check.py
+python verification/erp_video_check.py
+python verification/video_pipeline_check.py
+```
+
 本项目不维护自动化测试套件。`verification/live_acceptance.py` 是可选的真实冒烟入口：`python verification/live_acceptance.py --confirm-store 27156808109149` 会打开和关闭授权店铺的空白窗口，使用独立验收库；只有明确需要真实验收时才运行。`python verification/workbench.py --manual` 可启动独立 A/B 手动验收页面。
 
-本期交付单机统一执行控制，不承诺隔离任意 Python 同步阻塞代码；此类处理器仍须改成非阻塞接口或受管脚本。历史状态接口仍有全量读取，日志归档/保留期限、任意工具大结果容量、文件与数据库配置一致性不在本期交付范围。不能把本地验收通过等同于所有框架问题已解决。
+本期交付单机统一执行控制，不承诺隔离任意 Python 同步阻塞代码；此类处理器仍须改成非阻塞接口或受管脚本。日志归档/保留期限、任意工具大结果容量、文件与数据库配置一致性不在本期交付范围。不能把本地验收通过等同于所有框架问题已解决。
 
 [一期执行文档](docs/unified-execution-plan.md)记录实际任务单；[验收记录](docs/phase-one-acceptance.md)记录验证结果；[改造前审查](docs/framework-review.md)保留问题基线。

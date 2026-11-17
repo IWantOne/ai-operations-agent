@@ -19,7 +19,7 @@ const rows = computed(() => {
     .sort((a,b) => priority[taskStage(a)] - priority[taskStage(b)] || b.id - a.id);
 });
 const reclaiming = computed(() => state.value.resources.filter(r => r.status === "CLOSING").length);
-const waiting = computed(() => state.value.requests.filter(r => r.kind === "ziniao.acquire" && ["QUEUED","RETRY_WAIT"].includes(r.status)).length);
+const waiting = computed(() => state.value.requests.filter(r => r.kind === "ziniao.acquire" && r.status === "PENDING").length);
 function reset() { term.value = ""; selected.value = "all"; }
 </script>
 <template>

@@ -3,12 +3,16 @@
 - ``stores()``：GET /api/open/amazon/stores，列出当前应用可访问的店铺。
 - ``request()``：POST /api/open/amazon/request，把 Amazon 请求透传给 ERP；
   ERP 返回 Amazon 的原始状态与正文，错误、限流、重定向都由调用方处理。
+- ``api()``：直连 ERP 自有接口（/api/open/erp/...）。
+- ``upload()``：multipart 上传单个文件，用于成片等大文件。
 - 只抛原始异常 ``ErpError``（带 HTTP 状态、正文、request_id、ERP code），
   不写日志，日志由工具层写 tool_call_log。
 """
 import json
+from pathlib import Path
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
 API_TYPES = ("sp-api", "ads")
 
@@ -60,8 +64,38 @@ class EffisellerClient:
         data = json.dumps(payload).encode() if payload is not None else None
         request = urllib.request.Request(self.base_url + path, data=data, method=method,
                                          headers={"Content-Type": "application/json", **self.headers})
+        return self._send(request, self.timeout)
+
+    def upload(self, path, file_path, field="file", timeout=None, content_type="video/mp4"):
+        """multipart 上传一个文件；返回结构同 ``api()``，由调用方判定回执是否有效。"""
+        source = Path(file_path)
+        boundary = uuid4().hex
+        head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
+                f"filename=\"{source.name}\"\r\nContent-Type: {content_type}\r\n\r\n").encode()
+        body = head + source.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+        request = urllib.request.Request(
+            self.base_url + path, data=body, method="POST",
+            headers={**self.headers, "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        return self._send(request, self.timeout if timeout is None else timeout)
+
+    def download(self, path, timeout=None):
+        """GET 同源地址并返回原始字节；只用于材料、成片等二进制内容。"""
+        target = path if path.startswith(("http://", "https://")) else self.base_url + path
+        request = urllib.request.Request(target, method="GET", headers=self.headers)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(request, timeout=self.timeout if timeout is None else timeout) as response:
+                return {"status": response.status,
+                        "content_type": response.headers.get_content_type(),
+                        "body": response.read()}
+        except urllib.error.HTTPError as exc:
+            body = self._decode(exc.read())
+            raise ErpError(self._message(exc.code, body), status=exc.code, body=body) from exc
+        except urllib.error.URLError as exc:
+            raise ErpError(f"连接智易飞失败：{exc.reason}") from exc
+
+    def _send(self, request, timeout):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return {"status": response.status, "body": self._decode(response.read())}
         except urllib.error.HTTPError as exc:
             body = self._decode(exc.read())

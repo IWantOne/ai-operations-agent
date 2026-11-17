@@ -1,9 +1,7 @@
 """浏览器适配器基类：只规定接口、统一异常类型与连接器码表，不实现、不写日志。
 
-- 四个公开方法只声明语义，实现、异常翻译和 resource_log 由 CliBrowser /
-  WebDriverBrowser 各自完成。
-- ConnectorCode 是唯一的码表：适配器写日志和抛异常都只能取这里的码，
-  两种连接方式因此不会各写各的事件名。
+- 四个公开方法只声明语义，实现、异常翻译和 resource_log 由 WebDriverBrowser 完成。
+- ConnectorCode 是唯一的码表：适配器写日志和抛异常都只能取这里的码。
 """
 from .errors import ConnectorCode, ConnectorError, Foreign
 

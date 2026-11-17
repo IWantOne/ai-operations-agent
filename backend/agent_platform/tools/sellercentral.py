@@ -1,10 +1,7 @@
 """紫鸟窗口里的 Seller Central：读页面状态、等自动登录、切到目标站点。
 
-属于资源池能力：窗口打开后由这里把店铺带到目标站点，业务层只负责调用。
-移植自旧项目 scripts/ziniao_marketplace.py 的核心，只保留平台用得到的三块：
-- 读页面：登录墙 / 验证码 / 反爬、头部可见国家
-- 等登录：紫鸟自动填账号密码时点掉提交；保存账号卡片可点时点它；验证码由紫鸟填
-- 切站点：在店铺当前域名上打开账号切换器，展开账号卡片，点目标国家行，再回读头部国家确认
+只通过 ``ctx.tool("browser.*")`` 操作执行已经借到的窗口，不自己开窗、不接管窗口。
+员工（差评、索赔、FBA）共用这一份登录/切站逻辑，不再各写一份。
 """
 import asyncio
 import json
@@ -97,14 +94,44 @@ const accountRow=rowsEls.length===1?'#platform-account-row':null;
 const links=Array.from(document.querySelectorAll('a[href]'));
 const signin=links.find(e=>{try{const u=new URL(e.href);return e.getClientRects().length&&u.pathname==='/signin';}catch(x){return false;}})
  || links.find(e=>/^(log\s*in|sign\s*in|登入|登录|登錄|ログイン|anmelden)$/i.test((e.textContent||'').trim())&&e.getClientRects().length);
+// 登录后亚马逊偶尔先给“切换账户 / 选取账户”页：卡片上有账号邮箱，点它继续。
+const chooser=(()=>{
+ const mailRe=/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+ const skip=/添加账户|新增帳戶|add account|konto hinzufügen|アカウントを追加|添加帐号/i;
+ const nodes=Array.from(document.querySelectorAll('a,button,[role="button"],li,div'))
+  .filter(e=>{
+   if(!e.getClientRects().length)return false;
+   const style=getComputedStyle(e);
+   if(style.visibility==='hidden'||style.display==='none')return false;
+   const text=(e.innerText||'').trim();
+   if(!text||text.length>160||skip.test(text))return false;
+   if(e.querySelector('input[type="password"]'))return false;
+   return mailRe.test(text);
+  });
+ if(!nodes.length)return null;
+ nodes.sort((a,b)=>(a.innerText||'').length-(b.innerText||'').length);
+ const hit=nodes[0];
+ // 卡片本身常是容器，真正能点的是里面的 a/button：优先点它。
+ const target=hit.querySelector('a,button,[role="button"],input')||hit;
+ if(!target.id)target.id='platform-switch-account';
+ return '#'+target.id;
+})();
 const cookie=Array.from(document.querySelectorAll('button, a, input[type="button"]'))
  .find(e=>e.getClientRects().length&&/continue without accepting|accept all cookies|拒绝|接受全部/i.test((e.innerText||e.value||'').trim()));
+// 登录按钮：亚马逊新版登录页用的是普通 button / kat-button，不带 continue 或 signInSubmit 的 id。
+let nextButton=pick('continue')||pick('signInSubmit');
+if(!nextButton){
+ const submit=Array.from(document.querySelectorAll('button,input[type="submit"],kat-button,a'))
+  .find(e=>e.getClientRects().length&&
+   /^(登录|登入|登錄|sign in|signin|anmelden|se connecter|accedi|ログイン|iniciar sesión)$/i.test((e.innerText||e.value||'').trim()));
+ if(submit){ if(!submit.id)submit.id='platform-signin-submit'; nextButton='#platform-signin-submit'; }
+}
 return {gate,blockedBy:blocked,ready:document.readyState,host:location.host,
  countryText:visible?country.innerText.trim():'',loginHref:href,
  signinUrl:signin?signin.href:null,cookieText:cookie?(cookie.innerText||cookie.value||'').trim().slice(0,40):null,
- accountCard,accountRow,accountRows:rowsEls.length,
+ accountCard,accountRow,accountRows:rowsEls.length,switchAccount:chooser,
  emailFilled:!!(mail&&mail.value),passwordFilled:!!(secret&&secret.value),otpFilled:!!(otp&&otp.value),
- nextButton:pick('continue')||pick('signInSubmit'),
+ nextButton:nextButton,
  deviceButton:form.device?'#auth-select-device-form input[type="submit"], #auth-select-device-form button':null,
  savedAccount:groups.length===1&&groups[0]&&(groups[0].id='platform-saved-login-account')?'#platform-saved-login-account':null};
 })()"""
@@ -116,6 +143,26 @@ CHINESE = {"US": "美国", "CA": "加拿大", "MX": "墨西哥", "UK": "英国",
            "IT": "意大利", "ES": "西班牙", "NL": "荷兰", "SE": "瑞典", "PL": "波兰", "BE": "比利时",
            "TR": "土耳其", "BR": "巴西", "JP": "日本", "IE": "爱尔兰", "SA": "沙特阿拉伯",
            "AE": "阿拉伯联合酋长国"}
+# 亚马逊页头按账号语言显示站点名：同一个站点可能是简体、繁体或英文，判断时要全认。
+# 例：意大利在繁体环境显示为「義大利」。
+MARKET_NAMES = {
+    "US": ("美国", "美國"), "CA": ("加拿大",), "MX": ("墨西哥",),
+    "UK": ("英国", "英國"), "DE": ("德国", "德國"), "FR": ("法国", "法國"),
+    "IT": ("意大利", "義大利"), "ES": ("西班牙",), "NL": ("荷兰", "荷蘭"),
+    "SE": ("瑞典",), "PL": ("波兰", "波蘭"), "BE": ("比利时", "比利時"),
+    "TR": ("土耳其",), "BR": ("巴西",), "JP": ("日本",), "IE": ("爱尔兰", "愛爾蘭"),
+    "SA": ("沙特阿拉伯", "沙烏地阿拉伯"), "AE": ("阿拉伯联合酋长国", "阿拉伯聯合大公國"),
+    "AU": ("澳大利亚", "澳大利亞"), "IN": ("印度",), "SG": ("新加坡",),
+}
+
+
+def market_names(code):
+    """站点的可接受名称：简体、繁体、英文。"""
+    return list(MARKET_NAMES.get(code, (CHINESE.get(code, ""),))) + [ENGLISH.get(code, "")]
+
+
+def name_matches(code, text):
+    return any(name and name in str(text or "") for name in market_names(code))
 
 
 async def read(ctx, shop):
@@ -158,10 +205,33 @@ async def wait_login(ctx, shop, timeout):
     cookies = 0
     cards = 0
     rows_clicked = 0
+    switches = 0
     while asyncio.get_running_loop().time() < deadline:
         gate = state.get("gate")
         if gate == "LOGGED_IN":
             return state
+        # 亚马逊的“切换账户 / 选取账户”页：人工也是点一下账号卡片。
+        # 先按元素点，再用坐标点一次（组件会吞掉部分脚本点击），都无效才交给上层。
+        if state.get("switchAccount"):
+            if switches >= 3:
+                return state
+            switches += 1
+            selector = state.get("switchAccount")
+            await ctx.tool("browser.real_click", shop=shop, selector=selector)
+            await ctx.sleep(2)
+            state = await read(ctx, shop)
+            if state.get("gate") == "LOGGED_IN" or not state.get("switchAccount"):
+                continue
+            point = await ctx.tool("browser.evaluate", shop=shop, expression=(
+                f"(()=>{{const e=document.querySelector({json.dumps(selector)});"
+                "if(!e)return JSON.stringify({});const r=e.getBoundingClientRect();"
+                "return JSON.stringify({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});})()"))
+            try:
+                center = json.loads(point) if isinstance(point, str) else {}
+            except ValueError:
+                center = {}
+            if center.get("x"):
+                await ctx.tool("browser.click_point", shop=shop, x=center["x"], y=center["y"])
         if gate in {"BLOCKED", "CAPTCHA"}:
             return state
         if gate == "SIGNIN_REQUIRED" and state.get("emailFilled") and submits < 2:
@@ -212,81 +282,120 @@ const top=document.elementFromPoint(x,y);
 return JSON.stringify({found:true,selected:/account-selected/.test(String(b.className)),
  x,y,inside:!!(top&&b.contains(top))});})()"""
 
-# 确认控件是 kat-button，真正的按钮在它的 shadow root 里：坐标点击打不中，
-# 只有对 shadow 里的 button 派发 click 才会走页面的切换逻辑。
-CONFIRM_BUTTON_JS = r"""(()=>{const want=/^(选择账户|選取帳戶|select account)$/i;
+# 确认控件是 kat-button，真正的按钮在它的 shadow root 里：JS 派发 click 不回走页面逻辑，
+# 需要拿到按钮的真实坐标后用坐标点击。
+CONFIRM_POINT_JS = r"""(()=>{const want=/^(选择账户|選取帳戶|select account)$/i;
 const all=[...document.querySelectorAll('kat-button,kat-action-button')];
 const host=all.find(e=>e.getAttribute('data-test')==='confirm-selection')||all.filter(e=>{
  const label=((e.getAttribute('label')||e.getAttribute('aria-label'))||'').trim();
  return want.test(label);}).pop();
 if(!host)return JSON.stringify({found:false});
 const inner=host.shadowRoot?host.shadowRoot.querySelector('button'):host;
-if(!inner)return JSON.stringify({found:false,reason:'NO_INNER'});
-if(inner.disabled||host.hasAttribute('disabled'))return JSON.stringify({found:false,reason:'DISABLED'});
+const target=inner||host;
+if(target.disabled||host.hasAttribute('disabled'))return JSON.stringify({found:false,reason:'DISABLED'});
 host.scrollIntoView({block:'center'});
-inner.click();
-return JSON.stringify({clicked:true,label:(host.getAttribute('label')||'').trim()});})()"""
+const r=target.getBoundingClientRect();
+if(!r.width||!r.height)return JSON.stringify({found:false,reason:'NO_RECT'});
+return JSON.stringify({found:true,x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2),
+ label:(host.getAttribute('label')||'').trim()});})()"""
 
 
-async def switch_market(ctx, shop, code, timeout):
-    """在店铺当前域名打开账号切换器，选中目标站点行，点底部确认，再回读落地站点。"""
-    label = CHINESE.get(code, code)
-    state = await read(ctx, shop)
-    host = str(state.get("host") or "")
-    if not host.startswith("sellercentral."):
-        raise RuntimeError(f"当前页面不是 Seller Central（{host or '未知域名'}），无法切换站点")
-    if state.get("gate") == "LOGGED_IN" and code_for_country(state.get("countryText")) == code:
-        return {"ok": True, "already": True, "countryText": state.get("countryText")}
-    await ctx.tool("browser.goto", shop=shop, url=f"https://{host}{SWITCHER_PATH}")
-    await ctx.sleep(6)
-    deadline = asyncio.get_running_loop().time() + timeout
-    row = None
-    expanded = 0
+async def _wait_market_row(ctx, shop, code, seconds):
+    """等站点行渲染出来；列表没展开时点一次分组标题。"""
+    deadline = asyncio.get_running_loop().time() + seconds
+    expanded = False
     while asyncio.get_running_loop().time() < deadline:
         result = await ctx.tool("browser.evaluate", shop=shop,
                                 expression=ROW_RECT_JS.replace("__CODE__", json.dumps(code))
-                                .replace("__LABELS__", json.dumps([CHINESE.get(code, ""), ENGLISH.get(code, "")],
+                                .replace("__LABELS__", json.dumps(market_names(code),
                                                                   ensure_ascii=False)))
         point = json.loads(result) if isinstance(result, str) else {}
         if point.get("found"):
-            row = point
-            break
-        if expanded < 1:
-            expanded += 1
+            return point
+        if not expanded:
+            expanded = True
             state = await read(ctx, shop)
             if state.get("accountCard"):
                 await ctx.tool("browser.real_click", shop=shop, selector=state["accountCard"])
                 await ctx.sleep(3)
                 continue
         await ctx.sleep(2)
+    return None
+
+
+async def _wait_row_state(ctx, shop, code):
+    """读一次目标站点行当前状态（是否已选中）。"""
+    result = await ctx.tool("browser.evaluate", shop=shop,
+                            expression=ROW_RECT_JS.replace("__CODE__", json.dumps(code))
+                            .replace("__LABELS__", json.dumps(market_names(code), ensure_ascii=False)))
+    return json.loads(result) if isinstance(result, str) else {}
+
+
+async def switch_market(ctx, shop, code, timeout, trace=None):
+    """在店铺当前域名打开账号切换器，选中目标站点行，点底部确认，再回读落地站点。"""
+    trace = trace if trace is not None else []
+    label = CHINESE.get(code, code)
+    state = await read(ctx, shop)
+    host = str(state.get("host") or "")
+    trace.append({"step": "open", "url": str(state.get("loginHref"))[:80], "gate": state.get("gate"),
+                  "name": state.get("countryText")})
+    if not host.startswith("sellercentral."):
+        raise RuntimeError(f"当前页面不是 Seller Central（{host or '未知域名'}），无法切换站点")
+    # 页头的站点名会停留在上一次选择上，不能当作“已经切好”的依据；
+    # 一律走一遍切换器，最终以调用方读到的 marketplaceId 为准。
+    # 列表偶尔一直转圈不渲染：等一会儿，然后强制刷新，最多 3 次。
+    url = f"https://{host}{SWITCHER_PATH}"
+    row = None
+    for attempt in range(1, 4):
+        await ctx.tool("browser.goto", shop=shop, url=url)
+        await ctx.sleep(6)
+        row = await _wait_market_row(ctx, shop, code, min(12.0, timeout / 2))
+        if row:
+            break
+        trace.append({"step": "row-wait", "attempt": attempt, "found": False})
+        if attempt < 3:
+            await ctx.sleep(2)
     if not row:
-        raise RuntimeError(f"账号切换器里没有找到 {label} 的站点行（列表可能还没展开）")
+        raise RuntimeError(f"站点列表刷新 3 次仍未加载出 {label} 的行（页面一直没渲染）")
+    trace.append({"step": "row", "selected": bool(row.get("selected")), "inside": bool(row.get("inside")),
+                  "x": row.get("x"), "y": row.get("y")})
     # 目标站点已经是当前站点时，再点一次行会取消选中，确认按钮就点不动了。
     if not row.get("selected"):
         if not row.get("inside"):
             raise RuntimeError(f"找到 {label} 的站点行，但点击位置被其它元素挡住")
+        hit = await ctx.tool("browser.evaluate", shop=shop, expression=(
+            f"(()=>{{const e=document.elementFromPoint({int(row['x'])},{int(row['y'])});"
+            "return e?e.tagName+'.'+String(e.className).slice(0,40):'none'})()"))
+        trace.append({"step": "row-hit", "element": str(hit)[:60]})
         await ctx.tool("browser.click_point", shop=shop, x=row["x"], y=row["y"])
         await ctx.sleep(1)
+        after = await _wait_row_state(ctx, shop, code)
+        trace.append({"step": "row-after", "selected": bool((after or {}).get("selected"))})
     confirm = None
     for _ in range(10):
-        result = await ctx.tool("browser.evaluate", shop=shop, expression=CONFIRM_BUTTON_JS)
+        result = await ctx.tool("browser.evaluate", shop=shop, expression=CONFIRM_POINT_JS)
         point = json.loads(result) if isinstance(result, str) else {}
-        if point.get("clicked"):
+        if point.get("found"):
+            await ctx.tool("browser.click_point", shop=shop, x=point["x"], y=point["y"])
             confirm = point
             break
+        trace.append({"step": "confirm-wait", "reason": point.get("reason")})
         await ctx.sleep(1)
     if not confirm:
         raise RuntimeError(f"选中了 {label}，但页面上没有可点的「选择账户」按钮")
-    deadline = asyncio.get_running_loop().time() + timeout
-    market_id = CODE_IDS.get(code, "")
+    trace.append({"step": "confirm", "x": confirm.get("x"), "y": confirm.get("y")})
+    # 点完确认先等页面离开选择器；切换是否真的生效由调用方用 marketplaceId 判定。
+    deadline = asyncio.get_running_loop().time() + min(timeout, 20)
     while asyncio.get_running_loop().time() < deadline:
         await ctx.sleep(2)
         state = await read(ctx, shop)
-        if market_id and market_id in str(state.get("loginHref") or ""):
-            return {"ok": True, "url": state.get("loginHref")}
-        if state.get("gate") == "LOGGED_IN" and code_for_country(state.get("countryText")) == code:
-            return {"ok": True, "countryText": state.get("countryText")}
-    raise RuntimeError(f"点了 {label} 的站点行和选择账户，但页面没有切过去")
+        href = str(state.get("loginHref") or "")
+        if href and "/account-switcher" not in href:
+            trace.append({"step": "landed", "url": href[:80]})
+            return {"ok": True, "url": href}
+    state = await read(ctx, shop)
+    trace.append({"step": "stuck", "url": str(state.get("loginHref"))[:80], "gate": state.get("gate")})
+    raise RuntimeError(f"点了 {label} 的站点行和选择账户，页面仍停在站点选择器")
 
 
 async def _home_url(ctx, shop):
@@ -298,7 +407,7 @@ async def _home_url(ctx, shop):
     return str(value) if value else None
 
 
-async def prepare(ctx, shop, marketplace_id, timeout):
+async def prepare(ctx, shop, marketplace_id, timeout, trace=None):
     """从店铺已登录的首页进入，需要时切到目标站点；返回 (页面状态, 站点代码)。"""
     code = MARKET_CODES.get(str(marketplace_id))
     host = CODE_HOSTS.get(code)
@@ -306,13 +415,27 @@ async def prepare(ctx, shop, marketplace_id, timeout):
         raise ValueError(f"站点 {marketplace_id} 没有对应的 Seller Central 地址")
     # 直接打开目标站点时，未登录的站点只会给一张营销页；先从店铺自己的首页进，
     # 那里才有可用的登录态和账号切换器。
-    start = await _home_url(ctx, shop) or f"https://{host}/"
-    await ctx.tool("browser.goto", shop=shop, url=start)
+    # 店铺窗口打开时就在它自己的首页上，先接住这个页面；只有不在 Seller Central 时
+    # 才导航到店铺配置的首页。直接从目标站点域名起跳会触发亚马逊重新认证。
+    state = await read(ctx, shop)
+    if not str(state.get("host") or "").startswith("sellercentral."):
+        start = await _home_url(ctx, shop) or f"https://{host}/"
+        await ctx.tool("browser.goto", shop=shop, url=start)
     state = await wait_login(ctx, shop, timeout)
     if state.get("gate") in {"BLOCKED", "CAPTCHA"}:
         return state, code
-    if state.get("gate") == "LOGGED_IN" and code_for_country(state.get("countryText")) == code:
+    if state.get("gate") == "LOGGED_IN" and name_matches(code, state.get("countryText")):
         return state, code
-    await switch_market(ctx, shop, code, timeout)
+    # 已登录页面也会出现带邮箱的账号区，不能只凭 switchAccount 判定登录失效。
+    if state.get("switchAccount") and state.get("gate") != "LOGGED_IN":
+        # 卡片点了不跳转时，重新从店铺首页进入一次；人工遇到这种情况也是刷新再点。
+        start = await _home_url(ctx, shop) or f"https://{host}/"
+        await ctx.tool("browser.goto", shop=shop, url=start)
+        state = await wait_login(ctx, shop, timeout)
+        if state.get("switchAccount") and state.get("gate") != "LOGGED_IN":
+            raise RuntimeError("登录态失效：停在亚马逊「切换账户」页，点账号卡片和刷新后仍不跳转")
+    await switch_market(ctx, shop, code, timeout, trace=trace)
     state = await wait_login(ctx, shop, timeout)
+    if state.get("switchAccount") and state.get("gate") != "LOGGED_IN":
+        raise RuntimeError("登录态失效：切站点后停在亚马逊「切换账户」页，点账号卡片不跳转")
     return state, code

@@ -8,3 +8,5 @@ __pycache__/
 /frontend/dist/
 .env
 .tmp-*/
+/deploy/bin/ffmpeg/
+/deploy/bin/ffmpeg-release-essentials.zip

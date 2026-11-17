@@ -36,6 +36,8 @@
 
 ## 规则
 
+- **唯一入口，禁止私自创建窗口**：业务、员工和脚本只传店铺 `sid`；`sid` 解析、登记、开窗、催还、回收只允许由 `resources` / `queueing` 通过 `ctx.window_for(sid)` 完成。任何模块不得自行调用 `ziniao-cli store open`、`startBrowser`、WebDriver/CDP 或浏览器进程创建窗口。脚本只操作已借到的窗口，只接收 `shop_id`，不接收 `sid`。
+- 一次执行只借一次窗口，后续步骤复用同一个 `shop_id`；同一次执行重复申请或另开窗口按框架缺陷处理。
 - 借不到只排队，不失败。排队原因写 `wait_reason`，界面可见。
 - 关窗失败留在 `CLOSING` 并记原因；催债人定期重试，确认关闭后才变 `RETURNED`。
   这期间该店铺的借用请求排队等叫号，不产生新状态。

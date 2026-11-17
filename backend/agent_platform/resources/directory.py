@@ -1,99 +1,47 @@
-"""店铺目录：业务只提交店铺 sid，由这里解析成紫鸟账号。
+"""店铺目录：sid → 紫鸟 browserId。
 
-数据来自两张表：
-- store_mapping：紫鸟账号 ↔ 领星店铺（sid、店铺名、站点），由 ERP 映射表导入；
-- amazon_store：智易飞亚马逊店铺目录（负数 sid、店铺名、站点、商户、市场）。
-正数 sid 直接查映射；负数 sid 先经亚马逊目录拿到店铺名，再回映射表找账号。
-业务模块不读部署文件，也不直接查这两张表。
+运行时只有一条转换：
+
+- 正数 sid：``store_binding`` 一行一个 sid，直接取 ``browser_id``；
+- 负数 sid：先用 ``sid_link`` 换成对应的正数 sid，再走同一条转换；
+- 取到的 ``browser_id`` 必须在 ``store_info``（紫鸟当前账号）里；不在就是绑定过期，报错等人重绑。
+
+``brand`` / ``account_name`` 只在建立绑定时用来划组（同一个 browserId 绑定同品牌的多个 sid），
+解析时不参与：账号名后缀（-US/-UK/-MX）和站点都不决定归属。
+
+``store_mapping`` 是旧的 ERP 导出快照，不参与解析。``amazon_store`` 是智易飞授权目录，
+只作为登记负数 sid 的原料。
 """
-import re
 import time
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[3]
 
 
-def _mapping_rows(store, sid):
-    rows = store.all("SELECT browser_id, account_name, site_region_code FROM store_mapping "
-                     "WHERE sid=?", (str(sid),))
-    if not rows:
-        rows = store.all("SELECT browser_id, account_name, site_region_code FROM store_mapping "
-                         "WHERE store_id=?", (str(sid),))
-    return rows
-
-
-def _by_positive(store, sid):
-    return {str(row["browser_id"]) for row in _mapping_rows(store, sid) if row.get("browser_id")}
-
-
-def _in_account(store, browser_id):
-    return bool(store.one("SELECT 1 FROM store_info WHERE shop_id=?", (str(browser_id),)))
-
-
-REGION_SUFFIX = {"CA": "-us", "US": "-us", "MX": "-us", "UK": "-uk", "DE": "-de",
-                 "FR": "-fr", "IT": "-it", "ES": "-es", "NL": "-nl", "SE": "-se"}
-
-
-def _by_prefix(store, name, region=""):
-    """映射账号名的字母前缀匹配紫鸟店铺名：'YIHANG主账号' 对上 'yihang子账号-US'。
-
-    多个店铺共用同一前缀时，按映射里的站点区域优先选同名区域的账号（北美→-US）。
-    """
-    text = str(name or "").strip()
-    match = re.match(r"[A-Za-z0-9]+", text)
-    prefix = (match.group(0) if match else "").lower()
-    if not prefix:
-        return set()
-    rows = store.all("SELECT shop_id, name FROM store_info WHERE lower(name) LIKE ?",
-                     (prefix + "%",))
-    shops = {str(row["shop_id"]): str(row["name"] or "").lower() for row in rows}
-    if len(shops) > 1 and region:
-        want = REGION_SUFFIX.get(str(region).upper(), "")
-        preferred = {sid for sid, name_text in shops.items() if want and name_text.endswith(want)}
-        if preferred:
-            return preferred
-    return set(shops)
-
-
-def _by_negative(store, sid):
-    row = store.one("SELECT seller_name, marketplace FROM amazon_store WHERE sid=?", (str(sid),))
-    if not row or not row["seller_name"]:
-        return set()
-    rows = store.all(
-        "SELECT browser_id FROM store_mapping WHERE lingxing_store_name=? AND site_region_name=?",
-        (row["seller_name"], row["marketplace"] or ""))
-    if not rows:
-        rows = store.all("SELECT browser_id FROM store_mapping WHERE lingxing_store_name=?",
-                         (row["seller_name"],))
-    return {str(item["browser_id"]) for item in rows if item.get("browser_id")}
+def _positive_sid(store, sid):
+    row = store.one("SELECT positive_sid FROM sid_link WHERE negative_sid=?", (sid,))
+    return str(row["positive_sid"]) if row else ""
 
 
 def account_for(store, sid):
-    """sid → 紫鸟账号；正数查映射表，负数经亚马逊店铺名回映射表。
+    """sid → 当前有效的紫鸟 browserId；没有绑定或绑定过期时直接报错，不猜账号。
 
-    映射里的紫鸟账号已不在当前店铺列表（店铺重建或换了账号）时，
-    按映射账号名的前缀匹配现有紫鸟店铺，避免过期映射把任务卡死。
+    负数 sid 可以直接绑在 ``store_binding`` 里（沃尔玛这类没有领星 sid 的店铺），
+    也可以先经 ``sid_link`` 换成对应的正数 sid 再查。
     """
-    text = str(sid).strip()
-    rows = _mapping_rows(store, text)
-    accounts = {str(row["browser_id"]) for row in rows if row.get("browser_id")}
-    if not accounts and text.startswith("-"):
-        accounts = _by_negative(store, text)
-        rows = []
-    if accounts and not any(_in_account(store, account) for account in accounts):
-        matched = set()
-        for row in rows:
-            matched |= _by_prefix(store, row.get("account_name"),
-                                  row.get("site_region_code") or "")
-        if len(matched) == 1:
-            return matched.pop()
-        if len(matched) > 1:
-            raise ValueError(f"店铺 sid={sid} 的账号前缀匹配到多个紫鸟店铺：{sorted(matched)}")
-    if len(accounts) == 1:
-        return accounts.pop()
-    if len(accounts) > 1:
-        raise ValueError(f"店铺 sid={sid} 对应多个紫鸟账号，需先核对映射表")
-    raise ValueError(f"店铺 sid={sid} 没有绑定紫鸟账号")
+    text = str(sid or "").strip()
+    if not text:
+        raise ValueError("店铺 sid 为空")
+    row = store.one("SELECT browser_id FROM store_binding WHERE sid=?", (text,))
+    if not row and text.startswith("-"):
+        positive = _positive_sid(store, text)
+        if positive:
+            row = store.one("SELECT browser_id FROM store_binding WHERE sid=?", (positive,))
+    if not row:
+        raise ValueError(f"sid={text} 在 store_binding 里没有绑定紫鸟账号")
+    browser_id = str(row["browser_id"] or "").strip()
+    if not browser_id:
+        raise ValueError(f"sid={text} 的绑定没有 browserId")
+    if not store.one("SELECT 1 FROM store_info WHERE shop_id=?", (browser_id,)):
+        raise ValueError(f"sid={text} 绑定的紫鸟账号 {browser_id} 已不在紫鸟店铺列表，请重新绑定")
+    return browser_id
 
 
 def refresh_amazon_stores(store, erp):

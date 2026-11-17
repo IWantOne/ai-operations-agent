@@ -1,10 +1,12 @@
 """Single authority for tasks, external work, control and draining."""
 import asyncio
 from collections import OrderedDict
+from dataclasses import dataclass
 import json
 import time
 import subprocess
 import weakref
+from typing import Callable
 
 from .dispatcher import Dispatcher
 from .repository import Repository, encode
@@ -18,11 +20,23 @@ from ..tools import ToolRegistry
 from ..settings.retry import RetrySettings
 from ..settings.timing import TimingSettings
 from ..settings.queue import QueueSettings
+from ..settings.scheduler import SchedulerSettings
 from ..settings.tools import ToolSettings
+from ..settings.windows import WindowSettings
 from ..settings.integrations import IntegrationSettings
 from ..logs.errors import exception_details, PersistedFailure
 from ..logs.writer import LogWriter
 from ..skills import load as load_skill
+
+
+# 任务明细只分两类：台账看逐条业务记录，批次看每次执行的结论。
+DETAIL_KINDS = {"cases": "台账", "runs": "批次"}
+
+
+@dataclass(frozen=True)
+class DetailSpec:
+    kind: str
+    provider: Callable
 
 
 class QueueService:
@@ -54,6 +68,8 @@ class QueueService:
         self.accepting, self.draining, self.recovered = True, False, True
         # 员工明细由员工目录自己提供，状态快照不再全量携带业务台账。
         self.details = {}
+        # 台账行上的业务动作也由员工登记，接口层不再按员工写死分支。
+        self.actions = {}
         self.executors = {
             "control.cancel": Executor(self._cancel_operation, "commands"),
             "task.run": Executor(self._task, "tasks", interruptible=True),
@@ -62,20 +78,37 @@ class QueueService:
             "ziniao.inspect": Executor(self._inspect, "control", True),
             "script.run": Executor(self._script, "operations", interruptible=True),
             "tool.call": Executor(self._tool, "operations"),
+            "work_item.run": Executor(self._work_item, "tasks", interruptible=True),
         }
 
     def register(self, *args, **kwargs):
         self.definitions.register(*args, **kwargs)
 
-    def register_detail(self, employee_key, provider):
-        """登记员工的任务明细读取入口；只在打开任务详情时读取，不进状态快照。"""
-        if not isinstance(employee_key, str) or not employee_key:
-            raise ValueError("明细必须绑定员工标识")
+    def register_detail(self, handler, provider, kind):
+        """按执行函数登记任务明细与展示类型；只在打开任务详情时读取。
+
+        明细属于具体任务：同步、提交、回填看批次结论；处理、核验、审计看逐条台账。
+        """
+        if not isinstance(handler, str) or not handler:
+            raise ValueError("明细必须绑定执行函数")
         if not callable(provider):
             raise ValueError("明细读取入口必须可调用")
-        if employee_key in self.details:
-            raise ValueError(f"员工明细已登记：{employee_key}")
-        self.details[employee_key] = provider
+        if kind not in DETAIL_KINDS:
+            raise ValueError("明细类型必须是 cases（台账）或 runs（批次）")
+        if handler in self.details:
+            raise ValueError(f"任务明细已登记：{handler}")
+        self.details[handler] = DetailSpec(kind, provider)
+
+    def register_action(self, name, handler):
+        """登记台账行上的业务动作；动作名全局唯一，由员工自己实现取数与提交。"""
+        if not isinstance(name, str) or not name:
+            raise ValueError("业务动作必须有名称")
+        if not callable(handler):
+            raise ValueError("业务动作必须可调用")
+        if name in self.actions:
+            raise ValueError(f"业务动作已登记：{name}")
+        self.actions[name] = handler
+        return handler
 
     def create_task(self, *args, **kwargs):
         return self.definitions.create_task(*args, **kwargs)
@@ -123,6 +156,12 @@ class QueueService:
         return self.repository.submit(kind, inputs, policy=policy or self.timing_settings.read(), retry_limit=limit,
             parent_attempt_id=parent_attempt_id, operation_key=operation_key, task_id=task_id,
             execution_id=execution_id, source=source, control=control)
+
+    def has_unfinished(self, task_id):
+        """任务是否还有未结束请求；员工目录只读这个结果。"""
+        return self.store.one(
+            "SELECT id FROM work_request WHERE task_id=? AND status IN ('QUEUED','RETRY_WAIT','RUNNING') "
+            "LIMIT 1", (task_id,)) is not None
 
     def submit(self, task_id, *, source="manual", operation_key=None, input_data=None, reject_overlap=False, retry_limit=None):
         task = self.store.one("SELECT * FROM task_info WHERE id=?", (task_id,))
@@ -209,7 +248,9 @@ class QueueService:
         lease = self.pool.get(inputs["lease_id"])
         if eid is not None and lease["execution_id"] != eid:
             raise ValueError("不能归还其他执行持有的窗口")
-        return await self.pool.release_once(lease["id"], user_stopped=self._user_stopped(lease["execution_id"], row))
+        lease = await self.pool.release_once(lease["id"], user_stopped=self._user_stopped(lease["execution_id"], row))
+        self.dispatcher.dispatch()
+        return lease
 
     async def _inspect(self, row, aid, eid, lease_id):
         lease = self.pool.get(json.loads(row["run_input"])["lease_id"])
@@ -230,6 +271,32 @@ class QueueService:
     async def _tool(self, row, aid, eid, lease_id):
         inputs = json.loads(row["run_input"])
         return await self.tools.call(inputs["name"], eid, **inputs.get("params", {}))
+
+    async def _work_item(self, row, aid, eid, lease_id):
+        inputs = json.loads(row["run_input"])
+        employee = str(inputs["employee_key"])
+        job = self.jobs.get(f"{employee}.item")
+        if job is None:
+            raise ValueError(f"员工条目处理器未注册：{employee}.item")
+        ctx = ExecutionContext(self, eid, aid)
+        ctx.input = {**ctx.input, **inputs}
+        from ..workqueue import set_execution
+        set_execution(self, int(inputs["item_id"]), eid)
+        result = await job.run(ctx)
+        state = result.get("item_state", "DONE") if isinstance(result, dict) else "DONE"
+        from ..workqueue import settle_category
+        category = {"WAITING": "infra", "FAILED": "fatal", "BLOCKED": "unknown"}.get(state)
+        if category:
+            settle_category(self, int(inputs["item_id"]), category,
+                            reason=str(result.get("reason") or ""),
+                            evidence=str(result.get("evidence") or ""),
+                            step=result.get("step"))
+        else:
+            from ..workqueue import settle
+            settle(self, int(inputs["item_id"]), state,
+                   step=result.get("step") if isinstance(result, dict) else None,
+                   reason=str(result.get("reason") or "") if isinstance(result, dict) else "")
+        return result
 
     def replay_safe(self, row):
         if row["kind"] == "task.run":
@@ -397,7 +464,8 @@ class QueueService:
 
     def _log(self, eid, action, content):
         self.log.write(action, content, execution_id=eid,
-                       task_id=self.execution(eid)["task_id"], level="ERROR" if action in {"execution_error", "cleanup_incomplete"} else "INFO")
+                       task_id=self.execution(eid)["task_id"],
+                       level="ERROR" if action in {"execution_error", "cleanup_incomplete", "execution_orphaned"} else "INFO")
 
     def request_pause(self, eid, reason="manual"):
         if eid not in self.running:
@@ -462,8 +530,13 @@ class QueueService:
         self.dispatcher.dispatch()
 
     async def collect_expired(self):
-        for eid in list(self.running):
-            row = self.execution(eid)
+        for request in self.store.all("SELECT id,last_execution_id FROM work_request "
+                                      "WHERE kind='task.run' AND status='RUNNING'"):
+            if request["id"] not in self.dispatcher.runners:
+                # 请求还挂着 RUNNING，进程里却没有执行体：既不会推进也不会超时，必须当场收尾。
+                self._orphaned(request["id"], request["last_execution_id"])
+                continue
+            row = self.execution(request["last_execution_id"])
             if timing.elapsed(row["timer_started_at"], row["timer_stopped_at"], self.clock()) >= row["timeout_seconds"]:
                 self._queue_expiry(row)
         for lease in self.store.all("SELECT * FROM resource_lease WHERE status='ACTIVE' AND expires_at<=?", (self.clock(),)):
@@ -490,6 +563,16 @@ class QueueService:
             return False
         return not self.store.one(
             "SELECT id FROM work_request WHERE execution_id=? AND status IN ('QUEUED','RETRY_WAIT','RUNNING')", (eid,))
+
+    def _orphaned(self, rid, eid):
+        """执行体不在进程内：如实收尾并留下证据，绝不重放已发生的外部动作。"""
+        evidence = {"error": "执行体已不在进程内，未收到完成结果；需核对外部实际结果",
+                    "request_id": rid, "execution_id": eid}
+        self._log(eid, "execution_orphaned", evidence)
+        try:
+            finish(self, rid, "NEEDS_REVIEW", error=evidence)
+        except Exception as exc:
+            self.system.write("work_commit_error", {"request_id": rid, **exception_details(exc)}, level="ERROR")
 
     def _queue_expiry(self, execution):
         row = self.repository.get(execution["request_id"])
@@ -521,8 +604,10 @@ class QueueService:
         deadline = time.monotonic() + (timeout if timeout is not None else policy["shutdown_wait_seconds"])
         expired = False
         try:
-            while self.dispatcher.runners or self.store.one(
-                "SELECT id FROM work_request WHERE control=1 AND status IN ('QUEUED','RETRY_WAIT')"):
+            while (self.dispatcher.runners
+                   or self.store.one("SELECT id FROM work_request WHERE control=1 AND status IN ('QUEUED','RETRY_WAIT')")
+                   # RUNNING 的根请求也要等：没有执行体的会在下一拍被当成孤儿收尾。
+                   or self.store.one("SELECT id FROM work_request WHERE kind='task.run' AND status='RUNNING'")):
                 if not expired and time.monotonic() >= deadline:
                     expired = True
                     self.system.write("shutdown_wait_elapsed", {"action": action}, level="WARNING")
@@ -547,22 +632,37 @@ class QueueService:
             raise
 
     def snapshot(self):
-        executions = self.store.all("SELECT * FROM execution_info ORDER BY id DESC")
+        """Current read model: active work plus one latest state per task/shop.
+
+        The page polls this every two seconds, so history stays out of the snapshot and
+        is read on demand through the requests / logs endpoints.
+        """
+        executions = self.store.all(
+            "SELECT * FROM execution_info WHERE status IN ('STARTING','RUNNING','PAUSED') "
+            "OR id IN (SELECT MAX(id) FROM execution_info GROUP BY task_id) ORDER BY id DESC")
         for row in executions:
             row["elapsed_seconds"] = timing.elapsed(row["timer_started_at"], row["timer_stopped_at"], self.clock())
-        requests = self.store.all("SELECT r.*,b.used AS retry_count,b.retry_limit FROM work_request r "
-                                  "JOIN retry_budget b ON b.id=r.budget_id ORDER BY r.id")
+        execution_counts = {row["task_id"]: row["total"] for row in self.store.all(
+            "SELECT task_id, COUNT(*) AS total FROM execution_info GROUP BY task_id")}
+        requests = self.store.all(
+            "SELECT r.*,b.used AS retry_count,b.retry_limit FROM work_request r "
+            "JOIN retry_budget b ON b.id=r.budget_id "
+            "WHERE r.status IN ('QUEUED','RETRY_WAIT','RUNNING') ORDER BY r.id DESC")
         for request in requests:
             if "_sealed" in request["run_input"]:
                 request["run_input"] = json.dumps({"mode": json.loads(request["run_input"]).get("mode")})
+        leases = self.store.all(
+            "SELECT * FROM resource_lease WHERE status IN ('OPENING','ACTIVE','CLOSING') "
+            "OR id IN (SELECT MAX(id) FROM resource_lease GROUP BY shop_id) ORDER BY id DESC")
         return {"tasks": self.store.all("SELECT * FROM task_info ORDER BY id"), "requests": requests,
-                "executions": executions, "attempts": self.store.all("SELECT * FROM work_attempt ORDER BY id"),
-                "commands": self.store.all("SELECT * FROM control_command ORDER BY id"),
-                "leases": self.store.all("SELECT * FROM resource_lease ORDER BY id"),
-                "resources": self.store.all("SELECT * FROM resource_info ORDER BY id"),
+                "executions": executions, "execution_counts": execution_counts,
+                "leases": leases,
+                "resources": self.store.all("SELECT * FROM resource_info WHERE status!='CLOSED' ORDER BY id"),
                 "accepting": self.accepting, "draining": self.draining,
                 "fault": self.fault,
                 "settings": {"retry": self.retry_settings.read(), "queue": self.queue_settings.read(),
                              "tools": self.tool_settings.read(),
+                             "scheduler": SchedulerSettings(self.store).read(),
+                             "windows": WindowSettings(self.store).read(),
                              "integrations": self.integration_settings.all_public(),
                              "runtime": {"timing": self.timing_settings.read()}}}

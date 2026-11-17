@@ -1,4 +1,4 @@
-"""连接方式的选择与凭据保护。CLI 与 WebDriver 是两个平级浏览器实现。"""
+"""WebDriver 连接与凭据保护；CLI 不再是可选连接方式。"""
 import asyncio
 import http.client
 import json
@@ -9,17 +9,22 @@ from uuid import uuid4
 
 from .browser import Browser, ConnectorCode
 from .errors import ConnectorError, Foreign
-from .ziniao import CliBrowser
 from ..logs.errors import exception_details
 from ..logs.writer import LogWriter
+
+# 店铺名后缀（…-UK / …-DE）→ 该店铺自己站点的域名后缀。
+STORE_DOMAINS = {"UK": "co.uk", "US": "com", "DE": "de", "FR": "fr", "IT": "it", "ES": "es",
+                 "CA": "ca", "JP": "co.jp", "MX": "com.mx", "AU": "com.au", "NL": "nl",
+                 "SE": "se", "PL": "pl", "BE": "com.be", "TR": "com.tr", "AE": "ae",
+                 "SA": "sa", "IE": "ie", "IN": "in", "SG": "sg", "BR": "com.br"}
 from ..settings.secrets import protect
 from ..settings.timing import TimingSettings
+from ..settings.windows import WindowSettings
 
 
 class WebDriverBrowser(Browser):
     """通过本机 WebDriver HTTP 接口操作店铺窗口。
 
-    与 CliBrowser 平级，共同继承 Browser 适配器基类。
     分层（见框架图）：
 
     - 传输层 request() 只调平台、只抛原始异常（ValueError 带 HTTP 码/正文），
@@ -208,7 +213,10 @@ class WebDriverBrowser(Browser):
                           "reason": "开窗前窗口已在运行，不接管也不关闭"}, level="WARNING")
             raise Foreign(f"店铺 {shop_id} 窗口已在运行，归属未经工作台确认，拒绝接管")
         try:
-            result = await self._observe("startBrowser", browserId=shop_id, isHeadless=True)
+            # 默认有头：无头模式亚马逊可能判定为异常环境，把已登录店铺打回登录/切换账户页。
+            # 操作者可以在「紫鸟连接」里显式开启无头；两种连接方式都读同一个开关。
+            headless = WindowSettings(self.store).read()["headless"]
+            result = await self._observe("startBrowser", browserId=shop_id, isHeadless=headless)
         except Exception as exc:
             raise ConnectorError(f"店铺 {shop_id} 开窗请求失败，远端结果不明：{exc}") from exc
         if not result.get("debuggingPort"):
@@ -311,28 +319,43 @@ class WebDriverBrowser(Browser):
                 continue
             keys = (row.get("browserId"), row.get("browserOauth"))
             if any(str(key) in targets for key in keys if key not in (None, "")):
-                return str(row.get("launcherPage") or "") or None
-        return None
+                page = str(row.get("launcherPage") or "") or ""
+                return self._default_home(shop_id) or page or None
+        return self._default_home(shop_id)
+
+    def _default_home(self, shop_id):
+        """紫鸟没配启动页时，用店铺名后缀（…-UK）还原它自己的站点首页。
+
+        账号在哪个站点是店铺属性；先落在店铺自己的站点，再用站点选择器切到目标站点，
+        直接跳目标站点域名会被亚马逊要求重新认证。
+        """
+        name = str(self.stores.get(str(shop_id)) or "")
+        suffix = name.rsplit("-", 1)[-1].strip().upper() if "-" in name else ""
+        tld = STORE_DOMAINS.get(suffix)
+        return f"https://sellercentral.amazon.{tld}/" if tld else None
 
 
 class Connections:
     def __init__(self, store, stores, path):
         self.store, self.stores, self.path = store, stores, path
-        self.config = json.loads(protect(path.read_bytes(), True)) if path.exists() else {"mode": "cli"}
-        self.browser = self.adapter(self.config)
+        saved = json.loads(protect(path.read_bytes(), True)) if path.exists() else None
+        # 旧的 CLI 配置不再使用；没有 WebDriver 配置就保持未连接，等页面重新保存。
+        self.config = saved if saved and saved.get("mode") == "webdriver" else None
+        self.browser = self.adapter(self.config) if self.config else None
         self.lock = asyncio.Lock()
 
     def adapter(self, config):
-        """按配置选择浏览器实现。CLI 与 WebDriver 平级，互不继承。"""
-        if config["mode"] == "webdriver":
-            return WebDriverBrowser(self.store, self.stores, config)
-        return CliBrowser(self.store, self.stores)
+        if not config:
+            return None
+        return WebDriverBrowser(self.store, self.stores, config)
 
     def summary(self):
+        if not self.config:
+            return None
         return {k: v for k, v in self.config.items() if k in ("mode", "company", "username", "port")}
 
     async def refresh(self):
-        if getattr(self.browser, "query", None) is None:
+        if self.browser is None:
             return dict(self.stores)
         return await self.sync_stores()
 
@@ -341,15 +364,18 @@ class Connections:
         rows = self.store.all("SELECT shop_id, name, oauth FROM store_info WHERE expired=0 ORDER BY id")
         self.stores.clear()
         self.stores.update({row["shop_id"]: row["name"] for row in rows})
-        browser = self.browser
-        browser.stores = dict(self.stores)
-        if isinstance(getattr(browser, "oauth", None), dict):
-            browser.oauth.clear()
-            browser.oauth.update({row["shop_id"]: row["oauth"] for row in rows if row["oauth"]})
+        if self.browser is None:
+            return dict(self.stores)
+        self.browser.stores = dict(self.stores)
+        if isinstance(getattr(self.browser, "oauth", None), dict):
+            self.browser.oauth.clear()
+            self.browser.oauth.update({row["shop_id"]: row["oauth"] for row in rows if row["oauth"]})
         return dict(self.stores)
 
     async def sync_stores(self):
         """从紫鸟账户拉店铺列表并写库；失败时保留上次结果。"""
+        if self.browser is None:
+            raise ValueError("请先在「配置 → 工具 → 紫鸟连接」保存 WebDriver 连接")
         reply = await self.browser.query("getBrowserList")
         if isinstance(reply, tuple):
             reply = reply[0]
@@ -377,9 +403,9 @@ class Connections:
         return self.load_stores()
 
     async def account_overview(self):
+        if not self.config or self.browser is None:
+            raise ValueError("请先在「配置 → 工具 → 紫鸟连接」保存 WebDriver 连接")
         account = self.summary()
-        if account["mode"] != "webdriver":
-            raise ValueError("账户店铺概览当前支持 WebDriver 连接。请在 API 设置中配置账号。")
         try:
             await self.sync_stores()
         except Exception as exc:
@@ -411,53 +437,41 @@ class Connections:
                 "account": row["account"] or "",
                 "expired": bool(row["expired"]),
                 "running": True if opened else None if window_error else False,
-                "task_authorized": row["shop_id"] in self.stores,
             })
         return {"account": {key: account.get(key) for key in ("company", "username", "mode")},
                 "shops": rows, "window_error": window_error, "fetched_at": time.time()}
 
     async def configure(self, manager, values, save):
         async with self.lock:
-            mode = values.get("mode")
-            config = {"mode": mode}
-            if mode == "webdriver":
-                for key in ("company", "username", "password"):
-                    value = values.get(key)
-                    if not isinstance(value, str) or not value.strip():
-                        raise ValueError("请输入公司、账号和密码。")
-                    config[key] = value if key == "password" else value.strip()
-                port = values.get("port")
-                if type(port) is not int or not 1 <= port <= 65535:
-                    raise ValueError("请输入有效的本机端口（1–65535）。")
-                config["port"] = port
-            elif mode != "cli":
-                raise ValueError("未知连接方式。")
-            browser = self.adapter(config)
-            if mode == "webdriver":
-                await browser.verify()
-                self.stores.clear()
-                self.stores.update(browser.stores)
-            else:
-                browser._command()
+            config = {"mode": "webdriver"}
+            for key in ("company", "username", "password"):
+                value = values.get(key)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError("请输入公司、账号和密码。")
+                config[key] = value if key == "password" else value.strip()
+            port = values.get("port")
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("请输入有效的本机端口（1–65535）。")
+            config["port"] = port
+            browser = WebDriverBrowser(self.store, self.stores, config)
+            await browser.verify()
+            self.stores.clear()
+            self.stores.update(browser.stores)
             if save:
                 leases = self.store.one("SELECT id FROM resource_lease WHERE status IN ('OPENING','ACTIVE','CLOSING') LIMIT 1")
                 active = self.store.one("SELECT id FROM execution_info WHERE status IN ('STARTING','RUNNING','PAUSED') LIMIT 1")
                 if leases or active:
                     raise ValueError("请等待当前执行结束、窗口归还后再切换连接。")
-                if mode == "cli":
-                    self.path.unlink(missing_ok=True)
-                else:
-                    sealed = protect(json.dumps(config).encode())
-                    with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as file:
-                        tmp = file.name
-                        file.write(sealed)
-                    try:
-                        os.replace(tmp, self.path)
-                    finally:
-                        if os.path.exists(tmp):
-                            os.unlink(tmp)
+                sealed = protect(json.dumps(config).encode())
+                with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as file:
+                    tmp = file.name
+                    file.write(sealed)
+                try:
+                    os.replace(tmp, self.path)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
                 self.config, self.browser = config, browser
                 manager.pool.browser = browser
-                if mode == "webdriver":
-                    await self.sync_stores()
+                await self.sync_stores()
             return {"connection": self.summary()}

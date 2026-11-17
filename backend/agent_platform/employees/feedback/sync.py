@@ -1,8 +1,11 @@
 """差评同步：从智易飞拉当月 1–3 星反馈，过滤后按 sid + 站点 + 订单去重入库。"""
 import asyncio
 import time
+from collections import Counter
 
 from ...tools.effiseller import build_client
+from ...workqueue import enqueue
+from . import repository
 from .cases import inspect_row
 
 PAGE_SIZE = 100
@@ -50,20 +53,21 @@ def register(manager):
                 if record is None:
                     skipped.append(reason)
                     continue
-                existing = manager.store.one(
-                    "SELECT id FROM feedback_case WHERE sid=? AND marketplace_id=? AND order_id=?",
-                    (record["sid"], record["marketplace_id"], record["order_id"]))
+                existing = repository.by_order(manager, record["sid"],
+                                               record["marketplace_id"], record["order_id"])
                 if existing:
-                    manager.store.update("feedback_case", existing["id"], updated_at=now,
-                                         external_id=record["external_id"])
+                    repository.touch(manager, existing["id"], record["external_id"], now)
+                    enqueue(manager, "feedback", str(existing["id"]), {"case_id": str(existing["id"])})
                     kept += 1
                 else:
-                    manager.store.insert("feedback_case", {**record, "status": "NEW", "reason": "",
-                                                           "created_at": now, "updated_at": now})
+                    case_id = repository.insert_case(manager, record, now)
+                    enqueue(manager, "feedback", str(case_id), {"case_id": str(case_id)})
                     added += 1
+        summary = [f"{reason} {count}" for reason, count in Counter(skipped).most_common(3)]
         ctx.log("feedback_synced", {"total": total, "added": added, "kept": kept,
-                                    "skipped": len(skipped), "reasons": skipped[:10],
+                                    "skipped": len(skipped), "reasons": summary,
                                     "seconds": time.time() - started})
-        return {"total": total, "added": added, "kept": kept, "skipped": len(skipped)}
+        return {"total": total, "added": added, "kept": kept, "skipped": len(skipped),
+                "reasons": summary}
 
-    manager.register("feedback.sync", sync)
+    manager.register("feedback.pull", sync, restart_safe=True)

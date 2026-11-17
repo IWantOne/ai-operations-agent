@@ -2,6 +2,7 @@
 from .models import TERMINAL
 from .repository import encode
 from .retry import reserve_retry
+from ..logs.errors import exception_details
 
 
 def finish(service, request_id, status, *, result=None, error=None, safe=False):
@@ -44,3 +45,19 @@ def finish(service, request_id, status, *, result=None, error=None, safe=False):
     if request["kind"] == "task.run":
         for mapping in (service.pause_commands, service.resume_commands, service.pause_requests, service.pause_ids):
             mapping.pop(request["last_execution_id"], None)
+        # pull 跑完就唤醒同员工配对的 process；失败也唤醒，只排除取消/超时。
+        if status not in {"CANCELLED", "TIMEOUT"} and not service.draining:
+            task = service.store.one(
+                "SELECT employee_key,handler FROM task_info WHERE id=?", (request["task_id"],))
+            if task is not None and str(task["handler"]).endswith(".pull"):
+                handler = str(task["handler"])[:-len(".pull")] + ".process"
+                process = service.store.one(
+                    "SELECT id FROM task_info WHERE employee_key=? AND handler=? AND enabled=1 "
+                    "ORDER BY id DESC LIMIT 1", (task["employee_key"], handler))
+                if process is not None:
+                    try:
+                        service.submit(process["id"], source="pull", reject_overlap=True)
+                    except Exception as exc:
+                        service.system.write("process_wake_failed", {
+                            "employee": task["employee_key"], "handler": handler,
+                            **exception_details(exc)}, level="ERROR")

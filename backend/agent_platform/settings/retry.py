@@ -11,7 +11,7 @@ class RetrySettings:
 
     def read(self):
         row = self.store.one("SELECT value FROM platform_setting WHERE key='queue.retry'")
-        return json.loads(row["value"]) if row else {"enabled": False, "total_retries": 3}
+        return json.loads(row["value"]) if row else {"enabled": True, "total_retries": 3}
 
     def save(self, values):
         enabled = values.get("enabled")

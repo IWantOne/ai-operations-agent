@@ -15,7 +15,7 @@ import time
 from typing import Any, Iterator, Sequence
 
 LOG_TABLES = frozenset({"system_log", "execution_log", "runtime_log", "tool_call_log", "resource_log"})
-TABLES = LOG_TABLES | {"task_info", "work_request", "work_attempt", "retry_budget", "control_command", "execution_info", "resource_info", "resource_lease", "feedback_case", "feedback_case_run", "erp_video_requirement", "claim_case", "claim_attachment", "claim_event", "store_info"}
+TABLES = LOG_TABLES | {"task_info", "work_request", "work_attempt", "retry_budget", "control_command", "execution_info", "resource_info", "resource_lease", "feedback_case", "feedback_case_run", "erp_video_requirement", "claim_case", "claim_attachment", "claim_event", "claim_case_run", "fba_cost_candidate", "fba_cost_observation", "fba_cost_batch", "fba_cost_attempt", "store_binding", "sid_link", "amazon_store", "video_asset", "video_storyboard", "store_info", "work_item"}
 
 
 class Store:
@@ -40,9 +40,85 @@ class Store:
         if self.adapter.NAME != "sqlite":
             return
         self._add_column("store_info", "oauth", "TEXT NOT NULL DEFAULT ''")
-        self._add_column("feedback_case", "reported_at", "REAL")
-        self._add_column("feedback_case", "report_error", "TEXT NOT NULL DEFAULT ''")
         self._add_column("feedback_case", "execution_id", "INTEGER")
+        self._add_column("feedback_case", "step", "TEXT NOT NULL DEFAULT 'APPLY'")
+        self._add_column("feedback_case", "attempts", "INTEGER NOT NULL DEFAULT 0")
+        self._add_column("feedback_case", "next_at", "REAL")
+        self.connection.execute(
+            "UPDATE feedback_case SET step='DONE' WHERE step='APPLY' "
+            "AND status IN ('MANUAL','SUBMITTED','REMOVED','REJECTED')")
+        self.connection.commit()
+        self._add_column("erp_video_requirement", "attempts", "INTEGER NOT NULL DEFAULT 0")
+        self._add_column("erp_video_requirement", "next_at", "REAL")
+        self._add_column("work_item", "execution_id", "INTEGER")
+        self._add_column("fba_cost_attempt", "sid", "TEXT NOT NULL DEFAULT ''")
+        self._add_column("fba_cost_attempt", "msku", "TEXT NOT NULL DEFAULT ''")
+        self._add_column("claim_case", "shipment_db_id", "TEXT NOT NULL DEFAULT ''")
+        self._add_column("claim_case", "erp_followup_id", "TEXT NOT NULL DEFAULT ''")
+        self._add_column("claim_case", "erp_status", "TEXT NOT NULL DEFAULT ''")
+        self._migrate_claims()
+
+    def _migrate_claims(self) -> None:
+        """把旧索赔台账的 state 与批次 status 迁到「七态 + 处理阶段」，保留已有业务数据。
+
+        旧字段只在升级已有库时出现；新建库由 schema.sql 直接建全，不做兼容分支。
+        """
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(claim_case)")}
+        self._add_column("claim_case", "status", "TEXT NOT NULL DEFAULT 'NOT_SUBMITTED'")
+        self._add_column("claim_case", "step", "TEXT NOT NULL DEFAULT 'INBOX'")
+        self._add_column("claim_case", "erp_written_at", "REAL")
+        self.connection.executescript(
+            "CREATE INDEX IF NOT EXISTS claim_case_status ON claim_case(status, updated_at);"
+            "CREATE INDEX IF NOT EXISTS claim_case_step ON claim_case(step, updated_at);")
+        self.connection.commit()
+        if "state" in columns:
+            self.connection.execute(
+                "UPDATE claim_case SET "
+                "step=CASE "
+                " WHEN state='INBOX' THEN 'INBOX'"
+                " WHEN state='VERIFIED' THEN 'VERIFIED'"
+                " WHEN state='BLOCKED' THEN 'BLOCKED'"
+                " WHEN state='SUBMISSION_UNKNOWN' THEN 'SUBMISSION_UNKNOWN'"
+                " WHEN state='SUBMITTED_VERIFIED' THEN 'SUBMITTED'"
+                " WHEN state='ACKNOWLEDGED' AND (erp_status='NO_ACTION_REQUIRED' "
+                "   OR (case_id='' AND reason IN ('亚马逊标记该货件不符合调查资格','亚马逊没有返回差异')))"
+                "   THEN 'CLOSED'"
+                " WHEN state='ACKNOWLEDGED' THEN 'SUBMITTED'"
+                " ELSE 'BLOCKED' END, "
+                "status=CASE "
+                " WHEN erp_status='NO_ACTION_REQUIRED' OR (state='ACKNOWLEDGED' AND case_id='' "
+                "   AND reason IN ('亚马逊标记该货件不符合调查资格','亚马逊没有返回差异')) "
+                "   THEN 'NO_ACTION_REQUIRED'"
+                " WHEN case_id<>'' THEN 'SUBMITTED_PENDING'"
+                " ELSE 'NOT_SUBMITTED' END, "
+                "erp_written_at=CASE WHEN state='ACKNOWLEDGED' AND case_id<>'' "
+                "   THEN updated_at ELSE erp_written_at END "
+                "WHERE step='INBOX' AND status='NOT_SUBMITTED' AND state<>'INBOX'")
+            self.connection.commit()
+        runs = {row[1] for row in self.connection.execute("PRAGMA table_info(claim_case_run)")}
+        if "status" in runs:
+            self._rebuild_claim_runs()
+
+    def _rebuild_claim_runs(self) -> None:
+        """旧批次表的 status 列没有默认值；重建表并把业务值迁成 step。"""
+        self.connection.executescript(
+            "DROP INDEX IF EXISTS claim_case_run_claim;"
+            "ALTER TABLE claim_case_run RENAME TO claim_case_run_legacy;"
+            "CREATE TABLE claim_case_run ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " claim_id INTEGER NOT NULL REFERENCES claim_case(id),"
+            " execution_id INTEGER,"
+            " step TEXT NOT NULL,"
+            " reason TEXT NOT NULL DEFAULT '',"
+            " at REAL NOT NULL);"
+            "INSERT INTO claim_case_run (id,claim_id,execution_id,step,reason,at) "
+            " SELECT id,claim_id,execution_id,"
+            " CASE status WHEN 'SUBMITTED_VERIFIED' THEN 'SUBMITTED'"
+            " WHEN 'ACKNOWLEDGED' THEN 'SUBMITTED' ELSE status END,"
+            " reason,at FROM claim_case_run_legacy;"
+            "DROP TABLE claim_case_run_legacy;"
+            "CREATE INDEX IF NOT EXISTS claim_case_run_claim ON claim_case_run(claim_id, at);")
+        self.connection.commit()
 
     def _add_column(self, table: str, column: str, definition: str) -> None:
         columns = {row[1] for row in self.connection.execute(f"PRAGMA table_info({table})")}

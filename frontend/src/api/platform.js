@@ -37,10 +37,10 @@ export function object(value) {
   return typeof value === "string" ? JSON.parse(value || "{}") : value || {};
 }
 
-export const taskShopId = (task) => String(object(task.input_data).shop_id ?? "");
+export const taskShopId = (task) => String(task.shop_id ?? object(task.input_data).shop_id ?? "");
 export const shop = (task) => taskShopId(task) || "无店铺";
 export const shopRoute = (id) => ({menu: "resources", shop: String(id)});
-export const taskRoute = (task) => ({menu: "employees", owner: task.employee_key, task: task.id, filter: "all"});
+export const taskRoute = (task) => ({menu: "employees", owner: task.employee_key, task: task.id});
 export const routeHref = (params) => "?" + new URLSearchParams(params);
 export const stamp = (seconds) =>
   seconds == null
@@ -74,18 +74,16 @@ export function taskLabel(task) {
 }
 export const stages = {...columns, inactive: "未就绪"};
 export const states = {
-  STARTING: "启动中",
+  PENDING: "待执行",
   RUNNING: "执行中",
-  PAUSED: "人工暂停",
-  NEEDS_REVIEW: "需人工",
-  RETRY_WAIT: "等待自动重试",
-  QUEUED: "已排队",
+  SUCCEEDED: "成功",
   FAILED: "失败",
-  SUCCEEDED: "执行成功",
-  CANCELLED: "已取消",
-  TIMEOUT: "超时",
+  NEEDS_REVIEW: "需人工",
 };
+// The snapshot only carries the latest execution per task; totals come from execution_counts.
 export const attempts = (state, task) =>
   state.executions
     .filter((row) => row.task_id === task.id)
     .sort((a, b) => b.id - a.id);
+export const executionCount = (state, task) =>
+  Number((state.execution_counts || {})[task.id] || 0);

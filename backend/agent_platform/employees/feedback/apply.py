@@ -86,12 +86,6 @@ def _pick_option(state, choice):
     return next((o for o in state.get("options") or [] if o["text"].startswith(choice)), None)
 
 
-def _first_option(state):
-    options = [o for o in state.get("options") or []
-               if o["text"] and not o["text"].startswith("选择一个")]
-    return options[0] if options else None
-
-
 async def _choose_reason(ctx, shop, choice):
     state = await _form_state(ctx, shop)
     dropdowns = state.get("dropdowns") or []
@@ -106,17 +100,7 @@ async def _choose_reason(ctx, shop, choice):
         return False
     await ctx.tool("browser.click_point", shop=shop, x=option["x"], y=option["y"])
     await ctx.sleep(1.5)
-    state = await _form_state(ctx, shop)
-    dropdowns = state.get("dropdowns") or []
-    if len(dropdowns) >= 2:
-        await ctx.tool("browser.click_point", shop=shop,
-                       x=dropdowns[1]["x"], y=dropdowns[1]["y"])
-        await ctx.sleep(1.5)
-        state = await _form_state(ctx, shop)
-        option = _pick_option(state, choice) or _first_option(state)
-        if option:
-            await ctx.tool("browser.click_point", shop=shop, x=option["x"], y=option["y"])
-            await ctx.sleep(1.5)
+    # 只选主原因；次要原因是可选项，随手选一个反而让表单进入非法状态、提交按钮一直是灰的。
     return True
 
 

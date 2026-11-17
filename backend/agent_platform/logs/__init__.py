@@ -11,7 +11,7 @@ def query_logs(store, *, source="", level="", category="", execution_id=None, ca
                module="", event_type="", provider="", q="", since=None, until=None, page=1, page_size=50):
     if source and source not in LOG_TABLES:
         raise ValueError("日志来源无效")
-    if level not in {"", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+    if level not in {"", "INFO", "WARNING", "ERROR"}:
         raise ValueError("日志级别无效")
     if category not in {"", "UNKNOWN"}:
         raise ValueError("日志分类无效")

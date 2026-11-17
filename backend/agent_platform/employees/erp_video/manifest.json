@@ -1,0 +1,39 @@
+{
+  "employee": {
+    "key": "erp_video",
+    "name": "摄影需求对接员",
+    "description": "拉取智易飞摄影需求，处理时生成九镜成片，生成完成即回传"
+  },
+  "tasks": [
+    {
+      "name": "摄影需求拉取",
+      "task_key": "erp_video.pull",
+      "handler": "video.pull",
+      "input": {
+        "max_pages": 100,
+        "reopen_limit": 5
+      },
+      "timeout_seconds": 300,
+      "schedules": [
+        {
+          "key": "每 10 分钟",
+          "interval_seconds": 600
+        }
+      ]
+    },
+    {
+      "name": "摄影处理",
+      "task_key": "erp_video.process",
+      "handler": "video.process",
+      "input": {},
+      "timeout_seconds": 7200,
+      "resume_enabled": true,
+      "schedules": [
+        {
+          "key": "兜底：每 30 分钟检查待处理/next_at",
+          "interval_seconds": 1800
+        }
+      ]
+    }
+  ]
+}

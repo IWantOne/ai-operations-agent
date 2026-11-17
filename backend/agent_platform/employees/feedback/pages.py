@@ -4,6 +4,8 @@
 """
 import json
 
+from urllib.parse import parse_qs, urlparse
+
 from .bindings import url_for
 
 ROW_SCRIPT = r"""(()=>{
@@ -129,10 +131,24 @@ def requests_review(menu):
 
 
 async def open(ctx, shop, marketplace_id):
-    """打开反馈管理器；没有对应站点时抛出可读原因。"""
+    """打开反馈管理器；站点上下文已切好，沿用当前域名，不再跳到站点专属域名。
+
+    亚马逊新版卖家后台切换站点后域名不变（如 UK 账号切到法国仍在 sellercentral.amazon.co.uk），
+    再跳到 amazon.fr 会被要求重新认证，反而弹出登录/切换账户页。
+    """
     url = url_for(marketplace_id)
     if not url:
         raise ValueError(f"站点 {marketplace_id} 没有对应的 Seller Central 地址")
+    state = await ctx.tool("browser.read", shop=shop)
+    host = str((state or {}).get("host") or "")
+    if host.startswith("sellercentral."):
+        url = f"https://{host}/feedback-manager/index.html#/"
+        # 切站点后亚马逊把商户上下文放在 mons_sel_dir_mcid 里；跳转时丢掉它，
+        # 页面会回到默认站点，移除接口随之 401。
+        query = urlparse(str((state or {}).get("loginHref") or "")).query
+        mcid = parse_qs(query).get("mons_sel_dir_mcid") or []
+        if mcid:
+            url = f"https://{host}/feedback-manager/index.html?mons_sel_dir_mcid={mcid[0]}#/"
     await ctx.tool("browser.goto", shop=shop, url=url)
 
 

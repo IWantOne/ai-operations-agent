@@ -33,6 +33,12 @@ async def serve(args, app_factory):
     except Exception as exc:
         connections.load_stores()
         print(f"店铺列表刷新失败，使用上次同步结果：{exc}", flush=True)
+    from .resources import directory
+    from .tools.effiseller import build_client
+    try:
+        directory.refresh_amazon_stores(store, build_client(manager))
+    except Exception as exc:
+        print(f"亚马逊店铺目录刷新失败，使用上次结果：{exc}", flush=True)
     await manager.recover()
     scheduler.skip_missed()
     shutdown = asyncio.Event()

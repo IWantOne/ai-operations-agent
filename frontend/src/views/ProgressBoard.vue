@@ -1,6 +1,6 @@
 <script setup>
 import { computed, inject, ref } from "vue";
-import { columns, shop, attempts, taskStage, taskLabel } from "../api/platform";
+import { columns, shop, attempts, executionCount, taskStage, taskLabel } from "../api/platform";
 import TaskDetail from "../components/TaskDetail.vue";
 const { state, openTask } = inject("workbench");
 const selected = ref(null);
@@ -66,8 +66,8 @@ const chosen = computed(() =>
                 <span class="ap-board-cardtop"
                   ><span>{{ shop(t) }}</span
                   ><small>{{
-                    attempts(state, t).length
-                      ? "第 " + attempts(state, t).length + " 次"
+                    executionCount(state, t)
+                      ? "第 " + executionCount(state, t) + " 次"
                       : "尚未执行"
                   }}</small></span
                 ><strong>{{ t.name }}</strong
@@ -96,7 +96,7 @@ const chosen = computed(() =>
           </div>
         </div>
         <p v-if="!chosen.handler" class="ap-empty">此任务尚未绑定执行函数，可在任务详情中查看配置要求。</p>
-        <TaskDetail v-if="chosen.handler || attempts(state, chosen).length || state.requests.some(r => r.task_id === chosen.id && r.status === 'QUEUED')" :task="chosen" />
+        <TaskDetail v-if="chosen.handler || attempts(state, chosen).length || state.requests.some(r => r.task_id === chosen.id && r.status === 'PENDING')" :task="chosen" />
       </article>
     </section>
   </div>

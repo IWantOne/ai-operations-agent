@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from ..settings import load_tasks
 from ..settings.manifests import default_owner
+from ..scheduler import cron
 
 ROOT = Path(__file__).resolve().parent
 
@@ -147,7 +148,7 @@ def _task_change(manager, action, values):
                          input=json.loads(existing["input_data"]))
     entry["task_key"] = key
     if action == "delete_task" or (existing and values.get("handler", existing["handler"]) != existing["handler"]):
-        if store.one("SELECT id FROM work_request WHERE task_id=? AND status IN ('QUEUED','RETRY_WAIT','RUNNING')", (existing["id"],)):
+        if existing and manager.has_unfinished(existing["id"]):
             raise ValueError("任务有未结束的请求，请结束后再操作")
     if action == "delete_task":
         entry["archived"] = True
@@ -163,9 +164,14 @@ def _task_change(manager, action, values):
         if not isinstance(inputs, dict):
             raise ValueError("输入参数必须为 JSON 对象")
         schedules = values.get("schedules", entry.get("schedules", []))
-        if not isinstance(schedules, list) or any(not isinstance(p, dict) or not isinstance(p.get("key"), str) or
-                not isinstance(p.get("interval_seconds"), (int,float)) for p in schedules):
-            raise ValueError("定时计划需要名称和间隔秒数")
+        if not isinstance(schedules, list) or any(not isinstance(p, dict) or not isinstance(p.get("key"), str) or not p["key"]
+                                                  for p in schedules):
+            raise ValueError("定时计划需要名称")
+        for plan in schedules:
+            if plan.get("cron"):
+                cron.parse(plan["cron"])
+            elif not isinstance(plan.get("interval_seconds"), (int, float)) or plan["interval_seconds"] <= 0:
+                raise ValueError("定时计划要么写间隔秒数，要么写 5 段 cron 表达式")
         entry.update(name=name, handler=handler, input=inputs, schedules=schedules,
                      timeout_seconds=values.get("timeout_seconds", entry.get("timeout_seconds", manager.timing_settings.read()["task_timeout_seconds"])),
                      resume_enabled=values.get("resume_enabled", entry.get("resume_enabled", False)))

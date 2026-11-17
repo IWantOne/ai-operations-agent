@@ -94,7 +94,7 @@ onUnmounted(() => controller?.abort());
               <td class="log-time">{{ stamp(row.occurred_at) }}</td>
               <td class="log-operation">{{ row.event_label || row.action }}<small v-if="operationLabel(row)">{{ operationLabel(row) }}</small><small v-if="row.category === 'UNKNOWN'" class="log-error">资源结果未确认</small></td>
               <td>{{ definitions.modules[row.module] || row.source }}<small>{{ definitions.event_types[row.event_type] || '未登记事件' }}</small></td>
-              <td>{{ definitions.providers[row.provider] || '未标注' }}<small :class="{ 'log-error': ['ERROR', 'CRITICAL'].includes(row.level) }">{{ definitions.levels[row.level] || row.level }}</small></td>
+              <td>{{ definitions.providers[row.provider] || '未标注' }}<small :class="{ 'log-error': row.level === 'ERROR' }">{{ definitions.levels[row.level] || row.level }}</small></td>
               <td class="log-relations"><span v-if="row.execution_id">执行 #{{ row.execution_id }}</span><span v-if="row.task_id">任务 #{{ row.task_id }}</span><span v-if="row.borrow_id">申请 #{{ row.borrow_id }}</span><span v-if="!row.execution_id && !row.task_id && !row.borrow_id">—</span></td>
               <td><div class="log-preview">{{ summary(row) }}</div></td>
               <td><button class="ap-link" :aria-expanded="expanded === identity(row)" :aria-controls="'log-' + identity(row)" @click="expanded = expanded === identity(row) ? '' : identity(row)">{{ expanded === identity(row) ? '收起' : '展开' }}</button></td>

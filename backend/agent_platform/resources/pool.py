@@ -4,6 +4,7 @@
 没有 UNKNOWN，没有 blocked：关窗失败就留在 CLOSING，由催债人重试，
 确认关闭才转 RETURNED。规则见 docs/window-lifecycle.md。
 """
+import asyncio
 import time
 from ..connectors.errors import is_foreign, no_effect
 from ..logs.errors import exception_details
@@ -37,12 +38,30 @@ class ResourcePool:
             raise KeyError(lease_id)
         return row
 
+    def shop_for(self, sid):
+        """店铺 sid → 紫鸟账号；账号映射属于资源层，业务只提交 sid。"""
+        from . import directory
+        return directory.account_for(self.store, sid)
+
+    async def running_windows(self, shop_id):
+        """该账号当前已在运行的窗口（不是工作台开的）。"""
+        finder = getattr(self.browser, "find_windows", None)
+        if finder is None:
+            return []
+        return await finder(shop_id)
+
     def _log(self, action, lease, content, level="INFO"):
         self.log.write(action, {"shop_id": lease["shop_id"],
                        "resource_id": lease.get("resource_id"), "window_ref": lease.get("window_ref"), **content},
                        execution_id=lease["execution_id"], borrow_id=lease["id"], level=level)
 
+    def _need_browser(self):
+        if self.browser is None:
+            raise RuntimeError("请先在「配置 → 工具 → 紫鸟连接」保存 WebDriver 连接")
+        return self.browser
+
     def eligible(self, execution_id, shop_id, capacity):
+        self._need_browser()
         if not shop_id:
             raise ValueError("shop_id is required")
         stores = getattr(self.browser, "stores", None)
@@ -81,6 +100,7 @@ class ResourcePool:
             self.store.update("resource_lease", lease["id"], status="CLOSING", error_message=error)
 
     async def acquire_once(self, lease_id):
+        self._need_browser()
         lease = self.get(lease_id)
         try:
             window = await self.browser.open(lease["shop_id"])
@@ -114,14 +134,16 @@ class ResourcePool:
                 if getattr(exc, "retry_safe", False):
                     raise
             if is_foreign(exc):
-                # 本子之外的窗口：不动，报错让人处理（见 docs/window-lifecycle.md）。
+                # 本子之外的窗口：不接管；转 CLOSING 交给回收人，等残留清掉再重试。
                 with self.store.transaction():
-                    self.store.update("resource_info", lease["resource_id"], status="CLOSED",
+                    self.store.update("resource_info", lease["resource_id"], status="CLOSING",
                                       last_checked_at=self.clock(), error_message=details["error"])
-                    self.store.update("resource_lease", lease_id, status="FAILED", released_at=self.clock(),
+                    self.store.update("resource_lease", lease_id, status="CLOSING",
                                       error_message=details["error"])
-                    self._log(OWNERSHIP_CONFLICT, lease, {"operation": "open", **details}, "ERROR")
-                raise
+                    self._log(OWNERSHIP_CONFLICT, lease, {"operation": "open", **details}, "WARNING")
+                while await self.running_windows(lease["shop_id"]):
+                    await asyncio.sleep(1)
+                return await self.acquire_once(lease_id)
             # 远端结果不明：窗口可能已经打开，交给催债人回收。
             self.mark_closing(lease, details["error"])
             self._log(OPEN_FAILED, lease, {"operation": "open", **details}, "ERROR")
@@ -138,6 +160,7 @@ class ResourcePool:
 
     async def reclaim(self, lease):
         """催债人：关窗并确认；失败留在 CLOSING，下次再试。"""
+        self._need_browser()
         lease = self.get(lease["id"])
         if lease["status"] in {"RETURNED", "FAILED"}:
             return True
@@ -163,6 +186,7 @@ class ResourcePool:
             return False
 
     async def _close(self, lease_id, operation):
+        self._need_browser()
         lease = self.get(lease_id)
         try:
             # Connector ownership checks must reject unrelated windows.
@@ -190,6 +214,7 @@ class ResourcePool:
             raise
 
     async def inspect_once(self, lease_id, *, user_stopped):
+        self._need_browser()
         lease = self.get(lease_id)
         if lease["status"] in {"RETURNED", "FAILED"}:
             return lease

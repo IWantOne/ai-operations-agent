@@ -4,9 +4,9 @@ MODULES = {"system": "工作台系统", "execution": "任务执行", "runtime": 
 EVENT_TYPES = {"system": "系统运行", "settings": "配置变更", "task": "任务执行与控制",
                "schedule": "任务调度", "window": "窗口借还", "connection": "接口通信",
                "script": "脚本运行", "tool": "工具调用", "feedback": "差评处理",
-               "video": "摄影需求", "claims": "收货短缺索赔", "custom": "未登记事件"}
+               "video": "摄影需求", "claims": "收货短缺索赔", "fba": "FBA 成本", "custom": "未登记事件"}
 PROVIDERS = {"ziniao": "紫鸟"}
-LEVELS = {"DEBUG": "调试", "INFO": "信息", "WARNING": "警告", "ERROR": "错误", "CRITICAL": "严重错误"}
+LEVELS = {"INFO": "信息", "WARNING": "警告", "ERROR": "错误"}
 SOURCE_MODULES = {"system_log": "system", "execution_log": "execution", "runtime_log": "runtime",
                   "tool_call_log": "tools", "resource_log": "resources"}
 UNKNOWN_ACTIONS = ("INSPECT_FAILED", "OPEN_FAILED", "CLOSE_FAILED", "OWNERSHIP_CONFLICT")
@@ -15,16 +15,19 @@ UNKNOWN_ACTIONS = ("INSPECT_FAILED", "OPEN_FAILED", "CLOSE_FAILED", "OWNERSHIP_C
 GROUPS = [
     ("system_log", "system", "system", "", {
         "control_submitted": "控制命令已提交", "control_confirmed": "控制命令已确认", "control_failed": "控制命令未完成", "work_dispatch_error": "工作派发登记失败", "work_commit_error": "工作完成提交失败", "API_ERROR": "工作台接口异常", "shutdown_started": "开始停止服务",
-        "shutdown_wait_elapsed": "服务收尾等待时长已到"}),
+        "process_wake_failed": "唤醒处理任务失败", "shutdown_wait_elapsed": "服务收尾等待时长已到"}),
     ("system_log", "system", "settings", "", {
         "queue_settings_saved": "保存统一队列容量", "timing_settings_saved": "保存时间与停止策略",
         "retry_settings_saved": "保存任务重试策略", "tool_settings_saved": "保存工具配置",
+        "scheduler_settings_saved": "保存自动任务开关",
+        "window_settings_saved": "保存窗口显示方式",
         "integration_settings_saved": "保存外部应用配置"}),
     ("execution_log", "execution", "schedule", "", {
         "schedule_error": "定时计划错误并停用", "work_queued": "工作请求入队", "work_finished": "工作尝试结束", "schedule_skip": "跳过重叠调度",
         "schedule_missed_during_restart": "记录重启期间错过的调度"}),
     ("execution_log", "execution", "task", "", {
         "started": "开始执行", "execution_error": "执行异常", "cleanup_incomplete": "执行后的资源清理未完成",
+        "execution_orphaned": "执行体已丢失并收尾待核对",
         "task_enabled": "启用任务", "task_disabled": "停用任务", "window_wait": "执行申请店铺窗口"}),
     ("execution_log", "execution", "feedback", "", {
         "feedback_synced": "差评同步完成", "feedback_sync_failed": "差评同步失败",
@@ -33,11 +36,20 @@ GROUPS = [
     ("execution_log", "execution", "video", "", {
         "video_pulled": "摄影需求拉取完成", "video_reported": "成片回传批次完成",
         "video_delivered": "成片已回传", "video_delivery_failed": "成片回传失败",
-        "video_marked_failed": "已写失败原因", "video_blocked": "成片回传待处理"}),
+        "video_marked_failed": "已写失败原因", "video_blocked": "成片回传待处理",
+        "video_step": "生成步骤完成", "video_frame": "首帧进度",
+        "video_failed": "生成步骤失败", "video_generated": "成片生成完成"}),
     ("execution_log", "execution", "claims", "", {
         "claim_synced": "索赔收件箱同步完成", "claim_checked": "索赔核验批次完成",
-        "claim_verified": "索赔核验通过", "claim_submitted": "索赔已开案",
+        "claim_verified": "索赔核验通过", "claim_adopted": "沿用亚马逊已有 Case",
+        "claim_submitted": "索赔提交批次完成", "claim_opened": "索赔已开案",
         "claim_writeback": "Case 回填完成", "claim_writeback_failed": "Case 回填失败"}),
+    ("execution_log", "execution", "fba", "", {
+        "fba_audited": "FBA 成本核查完成", "fba_candidate_prepared": "FBA 成本候选已准备",
+        "fba_candidate_excluded": "FBA 候选被排除", "fba_batch_reserved": "FBA 提交批次已预留",
+        "fba_batch_started": "FBA 提交批次已开始", "fba_batch_uploaded": "FBA 提交批次已上传",
+        "fba_batch_verified": "FBA 提交批次已回读", "fba_batch_failed": "FBA 提交批次失败",
+        "fba_readback_checked": "FBA 成本回查完成"}),
     ("resource_log", "resources", "window", "", {
         "RECONCILED": "窗口核验完成", "INSPECT_FAILED": "窗口核验失败", "ACQUIRED": "获得窗口",
         "OPEN_REJECTED": "开窗被拒且核验未打开", "OPEN_FAILED": "打开窗口失败", "OWNERSHIP_CONFLICT": "窗口归属冲突",

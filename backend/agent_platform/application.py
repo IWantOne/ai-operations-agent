@@ -17,4 +17,5 @@ def build_application(store, browser, *, lease_seconds=None, clock=None):
     register_integrations(manager)
     register_browser(manager)
     scheduler = Scheduler(manager, **options)
+    manager.scheduler = scheduler
     return manager, scheduler

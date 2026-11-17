@@ -1,9 +1,14 @@
 <script setup>
-import { computed, inject, ref, watch } from "vue";
-import { taskShopId, taskStage, taskLabel, stages, stamp, attempts, taskRoute, routeHref } from "../api/platform";
+import { computed, inject, onMounted, ref, watch } from "vue";
+import { taskShopId, taskStage, taskLabel, stages, stamp, attempts, executionCount, taskRoute, routeHref } from "../api/platform";
 const { state, route, navigate, accountOverview, accountLoading, accountError, loadAccounts } = inject("workbench");
 const id = computed(() => String(route.value.shop || ""));
 const shop = computed(() => accountOverview.value?.shops.find(s => String(s.id) === id.value));
+const resource = computed(() => state.value.resources.find(r => String(r.shop_id) === id.value));
+const lease = computed(() => state.value.leases.find(l => l.resource_id === resource.value?.id
+  && ["OPENING", "ACTIVE", "CLOSING"].includes(l.status)));
+const holder = computed(() => state.value.tasks.find(t => t.id ===
+  state.value.executions.find(e => e.id === lease.value?.execution_id)?.task_id));
 const tasks = computed(() => state.value.tasks.filter(t => taskShopId(t) === id.value)
   .sort((a,b) => b.created_at - a.created_at || b.id - a.id));
 const status = ref("all"), employee = ref("all");
@@ -12,6 +17,8 @@ const employeeName = key => state.value.employees.find(e => e.key === key)?.name
 const visible = computed(() => tasks.value.filter(t => (status.value === "all" || taskStage(t) === status.value)
   && (employee.value === "all" || t.employee_key === employee.value)));
 watch(id, () => {status.value = "all"; employee.value = "all";}, {immediate: true});
+// 直接打开 ?menu=resources&shop=… 时没有经过账户页，必须自己把店铺信息读一次。
+onMounted(() => loadAccounts());
 </script>
 <template>
   <div class="ap-back"><a href="?menu=resources" @click.exact.prevent="navigate({menu:'resources'})">← 店铺列表</a></div>
@@ -30,10 +37,12 @@ watch(id, () => {status.value = "all"; employee.value = "all";}, {immediate: tru
       <div><dt>有效状态</dt><dd>{{ shop.expired === true ? '已过期' : shop.expired === false ? '未过期' : '待核验' }}</dd></div>
       <div><dt>窗口状态</dt><dd>{{ shop.running === true ? '已打开' : shop.running === false ? '已关闭' : '待核验' }}</dd></div>
     </dl>
+    <p v-if="lease" class="ap-muted">当前借用：{{ employeeName(holder?.employee_key) }} · {{ holder?.name || "未知任务" }} · 执行 #{{ lease.execution_id }} · 到期 {{ stamp(lease.expires_at) }}</p>
+    <p v-else class="ap-muted">当前无借用。</p>
     <p v-if="accountOverview?.window_error" class="ap-issue" role="status">{{ accountOverview.window_error }}</p>
   </section>
   <section class="ap-panel">
-    <div class="ap-panelhead"><div><h2>关联任务</h2><p>共 {{ tasks.length }} 项 · 汇总所有员工当前关联此店铺的任务</p></div></div>
+    <div class="ap-panelhead"><div><h2>此店铺的任务</h2><p>共 {{ tasks.length }} 项 · 任务输入里的 sid 解析到这个紫鸟账号后才会出现在这里</p></div></div>
     <div v-if="tasks.length" class="shop-task-filters">
       <label>任务状态<select v-model="status"><option value="all">全部状态</option><option v-for="(label,key) in stages" :key="key" :value="key">{{ label }}</option></select></label>
       <label>所属员工<select v-model="employee"><option value="all">全部员工</option><option v-for="key in owners" :key="key" :value="key">{{ employeeName(key) }}</option></select></label>
@@ -45,13 +54,13 @@ watch(id, () => {status.value = "all"; employee.value = "all";}, {immediate: tru
           <td><a :href="routeHref(taskRoute(task))" @click.exact.prevent="navigate(taskRoute(task))">{{ task.name }}</a><small>任务 #{{ task.id }}</small></td>
           <td>{{ employeeName(task.employee_key) }}</td>
           <td><span :class="['ap-badge',taskStage(task)]">{{ taskLabel(task) }}</span></td>
-          <td>{{ attempts(state,task).length }} 次</td><td>{{ stamp(attempts(state,task)[0]?.started_at) }}</td>
+          <td>{{ executionCount(state,task) }} 次</td><td>{{ stamp(attempts(state,task)[0]?.started_at) }}</td>
         </tr></tbody>
       </table>
     </div>
     <div v-else class="ap-empty">
       <template v-if="tasks.length">没有符合筛选条件的任务。<button class="ap-link" @click="status='all';employee='all'">清除筛选</button></template>
-      <template v-else>此店铺尚未关联任务。在员工任务的新增或编辑页面，选择「关联店铺」即可建立关联。
+      <template v-else>此店铺还没有任务。任务输入里的 sid 解析到当前紫鸟账号后，会在这里显示。
         <button class="ap-link" @click="navigate({menu:'employees'})">前往员工任务</button>
       </template>
     </div>
