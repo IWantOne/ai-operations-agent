@@ -13,6 +13,7 @@ from agent_platform.workqueue.dispatch import claim_and_submit
 class Ctx:
     id = 9
     attempt_id = 10
+    task_id = 0
 
 
 class Manager:
