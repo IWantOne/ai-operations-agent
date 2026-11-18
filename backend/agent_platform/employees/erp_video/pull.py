@@ -8,15 +8,19 @@ from ...workqueue import discard, enqueue, find
 ACTIVE_ITEM = {"PENDING", "QUEUED", "RUNNING", "WAITING"}
 
 
-def _stale(existing, item):
-    """本地这条是否还是上一轮留下的旧单。"""
+def _stale(existing, item, values):
+    """本地这条是否还是上一轮留下的旧单。
+
+    ERP 再次出现「未开始」只有在两种情况下才算新单：本地已收口（已交付），
+    或需求内容指纹变了。本地条目已判失败/待人工的，保留原记录，不重开重跑。
+    """
+    if values.get("fingerprint") and values["fingerprint"] != existing.get("fingerprint"):
+        return True
     if existing["status"] != "PENDING":
         return True
-    if item is not None and item["state"] not in ACTIVE_ITEM:
-        return True
-    if item is None and (int(existing["attempts"] or 0) or existing["reason"] or existing["evidence"]):
-        return True
-    return False
+    if item is None:
+        return bool(int(existing["attempts"] or 0) or existing["reason"] or existing["evidence"])
+    return item["state"] == "DONE"
 
 
 def register(manager):
@@ -39,7 +43,7 @@ def register(manager):
                             {"requirement_id": values["requirement_id"]})
                     added += 1
                     continue
-                if _stale(existing, item):
+                if _stale(existing, item, values):
                     reset_video(manager, values)
                     discard(manager, "erp_video", values["requirement_id"])
                     repository.delete(manager, existing["id"])
