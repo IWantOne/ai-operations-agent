@@ -16,7 +16,7 @@ DEFAULTS = {
     "retry_max_delay_seconds": 60,
     "cli_timeout_seconds": 60,
     "webdriver_timeout_seconds": 45,
-    "codex_timeout_seconds": 600,
+    "codex_timeout_seconds": 900,
     "erp_timeout_seconds": 30,
     "erp_upload_timeout_seconds": 180,
     "video_reopen_after_seconds": 600,

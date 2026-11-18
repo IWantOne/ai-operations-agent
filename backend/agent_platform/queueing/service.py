@@ -530,11 +530,12 @@ class QueueService:
         self.dispatcher.dispatch()
 
     async def collect_expired(self):
-        for request in self.store.all("SELECT id,last_execution_id FROM work_request "
-                                      "WHERE kind='task.run' AND status='RUNNING'"):
+        for request in self.store.all("SELECT id,last_execution_id,kind,run_input FROM work_request "
+                                      "WHERE kind IN ('task.run','work_item.run') AND status='RUNNING'"):
             if request["id"] not in self.dispatcher.runners:
                 # 请求还挂着 RUNNING，进程里却没有执行体：既不会推进也不会超时，必须当场收尾。
-                self._orphaned(request["id"], request["last_execution_id"])
+                self._orphaned(request["id"], request["last_execution_id"], request["kind"],
+                               request["run_input"])
                 continue
             row = self.execution(request["last_execution_id"])
             if timing.elapsed(row["timer_started_at"], row["timer_stopped_at"], self.clock()) >= row["timeout_seconds"]:
@@ -564,11 +565,21 @@ class QueueService:
         return not self.store.one(
             "SELECT id FROM work_request WHERE execution_id=? AND status IN ('QUEUED','RETRY_WAIT','RUNNING')", (eid,))
 
-    def _orphaned(self, rid, eid):
+    def _orphaned(self, rid, eid, kind="task.run", run_input=None):
         """执行体不在进程内：如实收尾并留下证据，绝不重放已发生的外部动作。"""
         evidence = {"error": "执行体已不在进程内，未收到完成结果；需核对外部实际结果",
                     "request_id": rid, "execution_id": eid}
         self._log(eid, "execution_orphaned", evidence)
+        if kind == "work_item.run" and run_input:
+            try:
+                inputs = json.loads(run_input)
+                from ..workqueue import settle_category
+                settle_category(self, int(inputs["item_id"]), "infra",
+                                reason="执行体丢失，条目退回队列等待重跑",
+                                evidence=json.dumps(evidence, ensure_ascii=False))
+            except Exception as exc:
+                self.system.write("work_commit_error", {"request_id": rid, **exception_details(exc)},
+                                  level="ERROR")
         try:
             finish(self, rid, "NEEDS_REVIEW", error=evidence)
         except Exception as exc:

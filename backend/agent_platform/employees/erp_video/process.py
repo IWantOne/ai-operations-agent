@@ -20,6 +20,10 @@ def _failure(exc):
     result = getattr(exc, "result", {}) or {}
     code = str(result.get("code") or "")
     reason = str(result.get("reason") or exc)
+    if isinstance(exc, TimeoutError) or code == "TIMEOUT":
+        # 生图本身就要十几分钟，超时属于基础设施失败：退避重试，不判终态。
+        return "WAITING", f"生成超时：{reason}", {"code": "TIMEOUT",
+                                                   "stage": getattr(exc, "stage", "")}
     if code == "ASIN_REDIRECT" or result.get("unrecoverable"):
         requested, landed = result.get("requestedAsin"), result.get("landedAsin")
         return "FAILED", f"ASIN 重定向：请求 {requested or '未知'}，落地 {landed or '未知'}", result
