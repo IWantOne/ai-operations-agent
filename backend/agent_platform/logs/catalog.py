@@ -14,25 +14,14 @@ UNKNOWN_ACTIONS = ("INSPECT_FAILED", "OPEN_FAILED", "CLOSE_FAILED", "OWNERSHIP_C
 # Each group: storage table, recording module, event type, external data provider, exact event labels.
 GROUPS = [
     ("system_log", "system", "system", "", {
-        "control_submitted": "控制命令已提交", "control_confirmed": "控制命令已确认", "control_failed": "控制命令未完成", "work_dispatch_error": "工作派发登记失败", "work_commit_error": "工作完成提交失败", "API_ERROR": "工作台接口异常", "shutdown_started": "开始停止服务",
-        "shutdown_wait_elapsed": "服务收尾等待时长已到"}),
+        "API_ERROR": "工作台接口异常", "EMPLOYEE_LOAD_FAILED": "员工加载失败"}),
     ("system_log", "system", "settings", "", {
-        "queue_settings_saved": "保存统一队列容量", "timing_settings_saved": "保存时间与停止策略",
-        "retry_settings_saved": "保存任务重试策略", "tool_settings_saved": "保存工具配置",
-        "scheduler_settings_saved": "保存自动任务开关",
-        "window_settings_saved": "保存窗口显示方式",
+        "framework_settings_saved": "保存并发与时限", "auto_settings_saved": "切换自动任务",
+        "tool_settings_saved": "保存工具配置", "window_settings_saved": "保存窗口显示方式",
         "integration_settings_saved": "保存外部应用配置"}),
     ("execution_log", "execution", "schedule", "", {
-        "schedule_error": "定时计划错误并停用", "work_queued": "工作请求入队", "work_finished": "工作尝试结束", "schedule_skip": "跳过重叠调度",
-        "schedule_missed_during_restart": "记录重启期间错过的调度",
         "PULL_FINISHED": "定时拉取结束"}),
     ("execution_log", "execution", "task", "", {
-        "started": "开始执行", "execution_error": "执行异常", "cleanup_incomplete": "执行后的资源清理未完成",
-        "execution_orphaned": "执行体已丢失并收尾待核对",
-        "task_enabled": "启用任务", "task_disabled": "停用任务", "window_wait": "执行申请店铺窗口",
-        "detail_queued": "明细入队", "detail_started": "明细开始运行",
-        "detail_finished": "明细运行结束", "detail_requeued": "明细回队尾",
-        "detail_interrupted": "明细中断回队首", "detail_retry_requested": "明细人工重跑",
         "DETAIL_FINISHED": "明细结算完成", "DETAIL_REQUEUED": "明细未结算回队尾"}),
     ("execution_log", "execution", "feedback", "", {
         "feedback_synced": "差评同步完成", "feedback_sync_failed": "差评同步失败",
@@ -56,12 +45,9 @@ GROUPS = [
         "fba_batch_verified": "FBA 提交批次已回读", "fba_batch_failed": "FBA 提交批次失败",
         "fba_readback_checked": "FBA 成本回查完成"}),
     ("resource_log", "resources", "window", "", {
-        "RECONCILED": "窗口核验完成", "INSPECT_FAILED": "窗口核验失败", "ACQUIRED": "获得窗口",
-        "OPEN_REJECTED": "开窗被拒且核验未打开", "OPEN_FAILED": "打开窗口失败", "OWNERSHIP_CONFLICT": "窗口归属冲突",
-        "RECLAIMED": "强制回收无主窗口",
-        "CLOSED": "归还并关闭窗口", "CLOSE_FAILED": "关闭窗口失败",
-        "WINDOW_GIVE_BACK_FAILED": "归还窗口失败", "FOREIGN_CLOSED": "关闭残留窗口"}),
-    # 连接器事件：日志与异常共用 ConnectorCode，CLI 与 WebDriver 写同一组码。
+        "FOREIGN_CLOSED": "关闭残留窗口", "WINDOW_GIVE_BACK_FAILED": "归还窗口失败",
+        "RECLAIM_FAILED": "回收窗口失败"}),
+    # 连接器事件：日志与异常共用 ConnectorCode，WebDriver 写这一组码。
     ("resource_log", "ziniao", "connection", "ziniao", {
         "CONNECTOR_RAW": "收到连接器原始返回", "CONNECTOR_ERROR": "连接器调用异常",
         "CONNECTOR_INTERRUPTED": "连接器调用中断", "WEBDRIVER_DISCOVERY_PROBE": "探测本机紫鸟接口"}),

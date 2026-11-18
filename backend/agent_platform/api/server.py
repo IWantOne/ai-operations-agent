@@ -9,169 +9,90 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from ..employees import list_employees, manage, visible_tasks
-from ..logs import read_logs, query_logs
+from ..logs import query_logs, read_logs
 from ..logs.errors import exception_details
-from ..logs.writer import LogWriter
-from ..executions import status as execution_status
-from ..skills import load as load_skill
-from .state import object_value, task_facts
-from ..queueing.connections import register_connections, seal_input
-from ..queueing.history import work_page
-from ..resources import directory
-from ..workqueue import batches as detail_batches, get as detail_get, process as detail_process, retry as detail_retry
 
 DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
-ACTIONS = {"run", "enable", "disable", "pause", "resume", "cancel", "continue", "shutdown"}
-MANAGEMENT = {"create_employee", "edit_employee", "delete_employee", "edit_task"}
+DETAIL_FIELDS = ("id", "employee_key", "business_key", "label", "sid", "shop_id", "payload",
+                 "status", "queue_seq", "attempts", "last_result", "reason", "window_waits",
+                 "transient_rounds", "next_at", "created_at", "updated_at")
+RUN_FIELDS = ("id", "status", "result", "reason", "evidence", "checkpoint", "started_at",
+              "finished_at", "interrupted_at")
+STATUS = {"Succeeded": "SUCCEEDED", "Failed": "FAILED", "NeedsReview": "NEEDS_REVIEW"}
 
 
-def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=None, frontend_dir=DIST, connections=None):
+def result_payload(result) -> dict:
+    """pull 结果转成页面认识的三态；其他类型直接暴露 KeyError。"""
+    return {"status": STATUS[type(result).__name__], "reason": getattr(result, "reason", ""),
+            "evidence": getattr(result, "evidence", "")}
+
+
+def start_panel(app, port=8765, *, browser_label="紫鸟", shutdown_event=None,
+                frontend_dir=DIST, connections=None):
     loop = asyncio.get_running_loop()
-    register_connections(manager, connections)
     token = secrets.token_urlsafe(24)
     frontend_dir = Path(frontend_dir).resolve()
-    panel = {"browser_label": browser_label, "can_shutdown": shutdown_event is not None, "token": token}
+    connections = connections or app.connections
+    panel = {"browser_label": browser_label, "can_shutdown": shutdown_event is not None,
+             "token": token}
 
-    def task_shop(task):
-        """The shop a task is about, resolved from its sid; never guessed from store names.
+    def employee_of(value) -> str:
+        if value not in app.employees:
+            raise ValueError(f"员工未加载：{value}")
+        return value
 
-        Fixed tasks carry sid in their input; per-run tasks (video.generate) carry it in
-        the latest request, so both are considered before giving up.
-        """
-        def sid_of(values):
-            return values.get("sid") or (values.get("task") or {}).get("sid")
-
-        try:
-            inputs = object_value(task.get("input_data"))
-        except (TypeError, ValueError):
-            inputs = {}
-        sid = sid_of(inputs)
-        if not sid:
-            latest = manager.store.one(
-                "SELECT run_input FROM work_request WHERE task_id=? ORDER BY id DESC LIMIT 1",
-                (task["id"],))
-            if latest:
-                sid = sid_of(object_value(latest["run_input"]))
-        if not sid:
-            return inputs.get("shop_id") or None
-        try:
-            return directory.account_for(manager.store, sid)
-        except (ValueError, KeyError, TypeError):
-            return None
-
-    async def snapshot():
-        state = manager.snapshot()
-        state["tasks"] = visible_tasks(manager, state["tasks"])
-        for task in state["tasks"]:
-            task["board_column"], task["status_label"] = task_facts(task, state)
-            task["shop_id"] = task_shop(task)
-        # 对外只暴露统一状态码；细状态留在 raw_status 供控制和日志使用。
-        for row in state["executions"]:
-            row["raw_status"] = row["status"]
-            row["status"] = execution_status.task(row["status"])
-        for row in state["requests"]:
-            row["raw_status"] = row["status"]
-            row["status"] = execution_status.task(row["status"])
-        for row in state["leases"]:
-            row["raw_status"] = row["status"]
-            row["status"] = execution_status.window(row["status"])
-        for row in state["resources"]:
-            row["raw_status"] = row["status"]
-            row["status"] = execution_status.window(row["status"])
-        return {**state, "connection": connections.summary() if connections else None, "panel": panel, "employees": list_employees(manager), "handlers": sorted(manager.jobs)}
-
-    async def skills():
-        sources = {}
-        for task in visible_tasks(manager, manager.store.all("SELECT * FROM task_info")):
-            path = object_value(task["input_data"]).get("skill_path")
-            if isinstance(path, str) and path and path not in sources:
-                try:
-                    sources[path] = load_skill(path)
-                except (OSError, UnicodeError) as exc:
-                    sources[path] = f"读取失败：{exc}"
-        return sources
+    def detail_of(employee, detail_id: int) -> dict:
+        row = app.store.one("SELECT * FROM detail_task WHERE id=?", (detail_id,))
+        if row is None:
+            raise ValueError("明细不存在")
+        if employee and row["employee_key"] != employee:
+            raise ValueError("明细不属于该员工")
+        batches = app.store.all(
+            "SELECT * FROM detail_run WHERE detail_task_id=? ORDER BY id", (detail_id,))
+        return {"detail": {key: row[key] for key in DETAIL_FIELDS},
+                "batches": [{key: run[key] for key in RUN_FIELDS} for run in batches]}
 
     async def action(name, values):
-        if manager.draining and name not in {"shutdown", "cancel", "resume", "inspect_window", "release_window"}:
-            raise ValueError("服务正在收尾，暂不接受修改；可继续查看状态和日志")
-        if name == "save_timing_settings":
-            return {"timing": manager.timing_settings.save(values)}
-        if name == "save_retry_settings":
-            return {"retry": manager.retry_settings.save(values)}
-        if name == "save_queue_settings":
-            return {"queue": manager.queue_settings.save(values)}
-        if name == "save_scheduler_settings":
-            settings = manager.scheduler.settings
-            was_auto = settings.read()["auto"]
-            result = settings.save(values)
-            # 从“停”切回“开”时，先把停机期间错过的触发记成错过，避免恢复瞬间集中补跑。
-            if result["auto"] and not was_auto:
-                manager.scheduler.skip_missed()
-            return {"scheduler": result}
+        if name == "pull":
+            key = employee_of(values.get("employee"))
+            return {"pull": result_payload(await app.scheduler.run_now(key))}
+        if name == "rerun":
+            app.queue.rerun(int(values["id"]))
+            return {}
+        if name == "auto":
+            enabled = values.get("enabled")
+            if type(enabled) is not bool:
+                raise ValueError("auto 需要布尔值 enabled")
+            app.scheduler.enabled = enabled
+            app.logs["system"].write("auto_settings_saved", {"enabled": enabled})
+            return {"auto": enabled}
+        if name == "inspect_window":
+            return await app.inspect_window(int(values["id"]))
+        if name == "save_framework_settings":
+            return {"framework": app.settings.save_framework(values)}
         if name == "save_window_settings":
             from ..settings.windows import WindowSettings
-            return {"windows": WindowSettings(manager.store).save(values)}
+            return {"windows": WindowSettings(app.store).save(values)}
         if name == "save_tool_settings":
-            return {"tools": manager.tool_settings.save(values)}
+            return {"tools": app.tool_settings.save(values)}
         if name == "save_integration":
             provider = values.get("provider")
-            return {"integration": manager.integration_settings.save(provider, values)}
+            return {"integration": app.integration_settings.save(provider, values)}
         if name == "test_integration":
             from ..tools.integrations import probe as integration_probe
-            provider = values.get("provider")
-            return {"integration": await integration_probe(manager, provider)}
-        kinds = {"account_overview": "ziniao.accounts", "detect_webdriver": "ziniao.detect",
-                 "verify_connection": "ziniao.verify", "save_connection": "ziniao.configure"}
-        if name in kinds:
-            inputs = seal_input(values) if name in {"verify_connection", "save_connection"} else {}
-            rid = manager.submit_work(kinds[name], inputs, operation_key=values.get("operation_key"))
-            return {"operation_id": rid}
-        if name in {"inspect_window", "release_window"}:
-            lease = manager.pool.get(int(values["id"]))
-            rid = manager.submit_work("ziniao.inspect" if name == "inspect_window" else "ziniao.release",
-                                      {"lease_id": lease["id"]}, execution_id=lease["execution_id"], control=True,
-                                      operation_key=values.get("operation_key"))
-            return {"operation_id": rid}
+            return {"integration": await integration_probe(app, values.get("provider"))}
+        if name == "detect_webdriver":
+            return await app.detect_webdriver()
+        if name == "verify_connection":
+            return await app.verify_connection(values)
+        if name == "save_connection":
+            return await app.save_connection(values)
+        if name == "account_overview":
+            return await app.account_overview()
         if name == "shutdown" and shutdown_event is not None:
-            manager.begin_drain()
             shutdown_event.set()
-            return
-        if name == "retry_detail":
-            detail_retry(manager, int(values["id"]))
-            return
-        if name in MANAGEMENT:
-            return manage(manager, name, values)
-        if name not in ACTIONS or name == "shutdown":
-            raise ValueError("操作不可用")
-        identity = int(values["id"])
-        if name in {"run", "enable", "disable", "continue"}:
-            if name == "continue":
-                execution = manager.store.one("SELECT task_id FROM execution_info WHERE id=?", (identity,))
-                task_id = execution["task_id"] if execution else None
-            else:
-                task_id = identity
-            task = manager.store.one("SELECT * FROM task_info WHERE id=?", (task_id,))
-            if not task or not visible_tasks(manager, [task]):
-                raise ValueError("任务已移除或不存在")
-            if name != "disable" and task["handler"] not in manager.jobs:
-                raise ValueError("请先编辑任务，选择已注册的执行函数")
-        if name == "run":
-            return {"request_id": manager.submit(identity, operation_key=values["operation_key"],
-                                                 input_data=values.get("input_data"))}
-        elif name in ("enable", "disable"):
-            manager.store.update("task_info", identity, enabled=int(name == "enable"))
-            LogWriter(manager.store, "execution_log").write(
-                "task_enabled" if name == "enable" else "task_disabled",
-                {"source": "panel"}, task_id=identity)
-        elif name == "pause":
-            return {"command_id": manager.request_pause(identity, "操作台人工暂停")}
-        elif name == "resume":
-            return {"command_id": manager.resume_execution(identity)}
-        elif name == "cancel":
-            return {"operation_id": manager.submit_work("control.cancel", {"request_id": identity}, control=True)}
-        elif name == "continue":
-            return {"request_id": manager.continue_from(identity)}
+            return {}
+        raise ValueError("操作不可用")
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, status, body, mime):
@@ -190,7 +111,7 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
             evidence = {"method": self.command, "path": urlsplit(self.path).path, **details}
             response = {"error": details["error"]}
             try:
-                LogWriter(manager.store, "system_log").write("API_ERROR", evidence, level="ERROR")
+                app.logs["system"].write("API_ERROR", evidence, level="ERROR")
             except Exception as log_error:
                 # An unavailable log store must not erase the original HTTP failure.
                 diagnostic = exception_details(log_error)
@@ -204,35 +125,19 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
             url = urlsplit(self.path)
             try:
                 if url.path == "/api/state":
-                    return self.json(200, asyncio.run_coroutine_threadsafe(snapshot(), loop).result(timeout=10))
-                if url.path.startswith("/api/operations/"):
-                    rid = int(url.path.rsplit("/", 1)[-1])
-                    row = manager.repository.get(rid)
-                    return self.json(200, {"id": rid, "status": row["status"],
-                        "result": json.loads(row["result_data"] or "null"),
-                        "error": json.loads(row["error_data"] or "null")})
+                    return self.json(200, {**app.snapshot(), "panel": panel,
+                                           "connection": connections.summary() if connections else None})
+                if url.path == "/api/settings":
+                    return self.json(200, {"framework": app.settings.read_framework()})
+                if url.path == "/api/details":
+                    query = parse_qs(url.query)
+                    ids = query.get("id")
+                    if not ids:
+                        raise ValueError("需要 id")
+                    employee = (query.get("employee") or [""])[-1]
+                    return self.json(200, detail_of(employee, int(ids[-1])))
                 if url.path == "/api/session":
                     return self.json(200, panel)
-                if url.path == "/api/process":
-                    keys = parse_qs(url.query).get("employee_key")
-                    if not keys:
-                        raise ValueError("需要 employee_key")
-                    return self.json(200, detail_process(manager, keys[-1]))
-                if url.path == "/api/details":
-                    ids = parse_qs(url.query).get("detail_id")
-                    if not ids:
-                        raise ValueError("需要 detail_id")
-                    detail = detail_get(manager, int(ids[-1]))
-                    if detail is None:
-                        raise ValueError("明细不存在")
-                    return self.json(200, {"detail": detail,
-                                           "batches": detail_batches(manager, detail["id"])})
-                if url.path == "/api/work":
-                    query = {key: values[-1] for key, values in parse_qs(url.query).items()}
-                    options = {key: query[key] for key in
-                               ("kind", "status", "task_id", "execution_id", "page", "page_size")
-                               if key in query}
-                    return self.json(200, work_page(manager.store, **options))
                 if url.path == "/api/logs/query":
                     query = {key: values[-1] for key, values in parse_qs(url.query).items()}
                     options = {key: query[key] for key in ("source", "level", "category", "module", "event_type", "provider", "q", "call_id") if key in query}
@@ -242,12 +147,10 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
                     for key in ("since", "until"):
                         if key in query:
                             options[key] = float(query[key])
-                    return self.json(200, query_logs(manager.store, **options))
+                    return self.json(200, query_logs(app.store, **options))
                 if url.path == "/api/logs":
                     ids = parse_qs(url.query).get("execution_id")
-                    return self.json(200, read_logs(manager.store, int(ids[-1]) if ids else None))
-                if url.path == "/api/skills":
-                    return self.json(200, asyncio.run_coroutine_threadsafe(skills(), loop).result(timeout=10))
+                    return self.json(200, read_logs(app.store, int(ids[-1]) if ids else None))
                 if url.path == "/favicon.ico":
                     return self.reply(204, b"", "image/x-icon")
                 resource = unquote(url.path[1:]) if url.path != "/" else "index.html"
@@ -281,8 +184,9 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
                     raise ValueError("需要对象格式的请求")
                 if not secrets.compare_digest(str(values.get("token", "")), token):
                     return self.json(403, {"error": "操作令牌无效"})
-                name = values.get("action")
-                result = asyncio.run_coroutine_threadsafe(action(name, values), loop).result(timeout=manager.timing_settings.read()["api_action_timeout_seconds"])
+                timeout = app.settings.read()["api_action_timeout_seconds"]
+                result = asyncio.run_coroutine_threadsafe(
+                    action(values.get("action"), values), loop).result(timeout=timeout)
                 self.json(200, {"ok": True, **(result or {})})
             except Exception as exc:
                 self.failure(400, exc)

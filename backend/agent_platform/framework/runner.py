@@ -1,13 +1,13 @@
 """主循环：领明细、借窗、跑员工、结算（spec §5 与任务 04 定稿）。
 
-结算只认 spec 那张表：未提交的窗口/临时故障回队尾，已提交的一律交人核对；
-停机取消不结算、留 RUNNING 给 recover，窗口照还。give_back 失败只记日志，
-不改已定的结果——这是 runner 唯一允许"捕获后记日志、不抛出"的位置。
+结算只认 spec 那张表；give_back 失败只记日志、不改已定的结果，
+这是 runner 唯一允许"捕获后记日志、不抛出"的位置。
 """
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Awaitable, Callable
 
 from .ctx import Ctx
@@ -26,11 +26,7 @@ class Employee:
 
 
 def _status_of(result: Result) -> str:
-    if isinstance(result, Succeeded):
-        return "SUCCEEDED"
-    if isinstance(result, Failed):
-        return "FAILED"
-    return "NEEDS_REVIEW"
+    return {Succeeded: "SUCCEEDED", Failed: "FAILED", NeedsReview: "NEEDS_REVIEW"}[type(result)]
 
 
 class Runner:
@@ -40,6 +36,8 @@ class Runner:
                  employees: dict[str, Employee], *, concurrency: int,
                  detail_timeout: float, borrow_timeout: float, lease_seconds: float,
                  pull_timeout: float, tool: Callable[..., Awaitable[Any]] | None = None,
+                 script: Callable[..., Awaitable[Any]] | None = None, services: Any = None,
+                 debug_port: Callable[[str], Awaitable[int]] | None = None,
                  log: Callable[[str, dict], None] | None = None,
                  sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> None:
         if detail_timeout + borrow_timeout >= lease_seconds:
@@ -56,6 +54,9 @@ class Runner:
         self.lease_seconds = lease_seconds
         self.pull_timeout = pull_timeout
         self.tool = tool
+        self.script = script
+        self.services = services
+        self.debug_port = debug_port
         self.log = log
         self.sleep = sleep
         self._tasks: set[asyncio.Task] = set()
@@ -90,11 +91,7 @@ class Runner:
         try:
             if employee.needs_window:
                 lease = await self._borrow(claim)
-            ctx = Ctx(item=Item(claim.business_key, claim.sid, claim.payload),
-                      shop_id=lease.shop_id if lease is not None else None,
-                      tool=self.tool, log_writer=self.log,
-                      checkpoint=lambda value: self.queue.checkpoint(claim.run_id, value),
-                      sleep=self.sleep, progress=progress)
+            ctx = self._context(claim, lease, progress)
             async with asyncio.timeout(self.detail_timeout) as limit:
                 result = await employee.run(ctx.item, ctx)
             self._settle(claim, result)
@@ -115,6 +112,28 @@ class Runner:
             if lease is not None:
                 await self._give_back(claim, lease)
 
+    def _context(self, claim: Claim, lease: Any, progress: dict) -> Ctx:
+        """整段借好的员工复用 runner 的租约；按步借窗的员工由 ctx.window() 自己借还。"""
+        return Ctx(
+            item=Item(claim.business_key, claim.sid, claim.payload),
+            shop_id=lease.shop_id if lease is not None else None,
+            tool=None if self.tool is None else partial(self._tool_call, claim.run_id),
+            script=None if self.script is None else partial(self.script, claim.run_id),
+            services=self.services,
+            log_writer=lambda action, content: self._log(
+                action, {**content, **self._brief(claim)}),
+            checkpoint=lambda value: self.queue.checkpoint(claim.run_id, value),
+            sleep=self.sleep, progress=progress,
+            borrow=lambda: self._borrow(claim),
+            give_back=lambda borrowed: self._give_back(claim, borrowed),
+            debug_port=self.debug_port, already_borrowed=lease is not None)
+
+    async def _tool_call(self, run_id: int | None, name: str, **params: Any) -> Any:
+        """tools/ 的页面工具收 shop；ctx 传出来的是 shop_id。"""
+        if name.startswith("browser."):
+            params["shop"] = params.pop("shop_id")
+        return await self.tool(name, run_id, **params)
+
     async def _borrow(self, claim: Claim) -> Any:
         try:
             async with asyncio.timeout(self.borrow_timeout):
@@ -130,18 +149,26 @@ class Runner:
                       {**self._brief(claim), "lease_id": lease.id, "shop_id": lease.shop_id,
                        "error": f"{type(exc).__name__}: {exc}"})
 
-    # ---------- 拉取 ----------
-
     async def pull(self, key: str) -> Result:
         employee = self.employees[key]
         if key in self._pulling:
             return Failed("上一次拉取尚未结束，本次跳过")
         self._pulling.add(key)
         try:
-            ctx = Ctx(item=None, shop_id=None, tool=self.tool, log_writer=self.log)
+            ctx = Ctx(item=None, shop_id=None,
+                      tool=None if self.tool is None else partial(self._tool_call, None),
+                      services=self.services,
+                      log_writer=lambda action, content: self._log(
+                          action, {"employee": key, **content}))
             try:
                 async with asyncio.timeout(self.pull_timeout) as limit:
                     items = await employee.pull(ctx)
+                if not isinstance(items, list):
+                    raise ValueError(f"pull 返回值不是 Item 列表：{type(items).__name__}")
+                for item in items:
+                    if not isinstance(item, Item):
+                        raise ValueError(f"pull 返回值不是 Item 列表：元素是 {type(item).__name__}")
+                    self.queue.notify(key, item.business_key, sid=item.sid, payload=item.payload)
             except TimeoutError as exc:
                 result: Result = (Failed(f"拉取超时 {self.pull_timeout} 秒")
                                   if limit.expired()
@@ -149,9 +176,6 @@ class Runner:
             except Exception as exc:
                 result = Failed(f"{type(exc).__name__}: {exc}")
             else:
-                for item in items:
-                    self.queue.notify(key, item.business_key, sid=item.sid,
-                                      payload=item.payload)
                 result = Succeeded(f"{len(items)} 条")
         finally:
             self._pulling.discard(key)
@@ -159,8 +183,6 @@ class Runner:
                                     "reason": getattr(result, "reason", ""),
                                     "evidence": getattr(result, "evidence", "")})
         return result
-
-    # ---------- 结算 ----------
 
     def _settle(self, claim: Claim, result: Any) -> None:
         if not isinstance(result, (Succeeded, Failed, NeedsReview)):

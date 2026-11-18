@@ -459,9 +459,8 @@ class Connections:
             self.stores.update(browser.stores)
             if save:
                 leases = self.store.one("SELECT id FROM resource_lease WHERE status IN ('OPENING','ACTIVE','CLOSING') LIMIT 1")
-                active = self.store.one("SELECT id FROM execution_info WHERE status IN ('STARTING','RUNNING','PAUSED') LIMIT 1")
-                if leases or active:
-                    raise ValueError("请等待当前执行结束、窗口归还后再切换连接。")
+                if leases:
+                    raise ValueError("请等待当前窗口归还后再切换连接。")
                 sealed = protect(json.dumps(config).encode())
                 with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as file:
                     tmp = file.name

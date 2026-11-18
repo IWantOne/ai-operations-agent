@@ -266,3 +266,17 @@ def test_T21_new_round_ignores_old_checkpoint(q, clock):
     [again] = q.claim(5, shop)
     assert again.payload == {"v": 2}
     assert q.checkpoint_of(again.detail_id) == {}            # 不继承上一轮
+
+
+# ---------- 任务 05：员工不许引用框架表 ----------
+FRAMEWORK_TABLES = ("detail_task", "detail_run", "resource_lease", "resource_info", "pull_run")
+
+
+def test_T22_employee_no_framework_tables():
+    hits = []
+    for path in _py(ROOT / "employees"):
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for table in FRAMEWORK_TABLES:
+            if re.search(rf"\b{table}\b", text):
+                hits.append(f"{path.relative_to(ROOT)}: {table}")
+    assert not hits, "员工代码引用框架表：\n" + "\n".join(hits)

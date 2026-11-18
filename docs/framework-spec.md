@@ -139,23 +139,49 @@ borrow 的判定顺序（2026-11-18 补）：
 ```python
 class Ctx:
     item: Item                          # 当前明细（pull 时为 None）
-    # 注：Item 类在任务 04 加进 results.py（Item(business_key, sid, payload)）。任务 03 先注解为 Any，不在 ctx.py 定义 Item。
-    shop_id: str | None                 # runner 已借好的窗口
+    shop_id: str | None                 # 当前窗口；块外为 None
     async def browser(self, action: str, **params) -> Any      # 调 tools/browser.*
     async def call(self, fn, *args, readonly: bool, **kw) -> Any
         # readonly=True：is_transient 的异常当场重试 3 次（2s/5s/15s），仍失败抛 Transient
         # readonly=False：不重试，原样抛出
+    async def tool(self, name: str, *, readonly: bool, **params) -> Any
+        # 调 tools/ 注册的任意工具（codex、api.request、mcp.*、amazon.*）；
+        # browser.* 自动带上当前窗口的 shop_id；readonly=True 走与 call 相同的重试
+    async def script(self, argv: list[str], **options) -> Any
+        # 通过 runtime 执行受管脚本；没注入 script 回调时抛 RuntimeError
+    @property
+    def services(self) -> SimpleNamespace
+        # 只读：store = 业务库，connections = 外部连接配置；员工用它读写自己的业务表
+    @asynccontextmanager
+    async def window(self) -> AsyncIterator[str]
+        # 按步骤借窗：块内 shop_id / browser / debug_port 可用，块结束立即归还
+    async def debug_port(self) -> int   # 当前窗口的调试端口（摄影脚本用）
     def log(self, action: str, content: dict) -> None
     def save_progress(self, value: dict) -> None               # 确认点
     @property
     def progress(self) -> dict
     def mark_submitted(self) -> None
-        # 提交前调用。之后若出现异常/超时，runner 一律 finish(NeedsReview)
     @classmethod
-    def for_test(cls, *, sleep) -> "Ctx"   # 仅测试用：无窗口、无库；sleep 可注入以跳过重试等待
+    def for_test(cls, *, sleep, tool=None, script=None, services=None, shop_id=None,
+                 progress=None, borrow=None, give_back=None, debug_port=None,
+                 already_borrowed=False) -> "Ctx"   # 仅测试用
 ```
 
-员工拿不到 `store`、`queue`、`window`。
+员工拿不到 `store`、`queue` 和窗口池对象；业务数据只能从 `services.store` 走自己的 repository。
+
+借窗规则（2026-11-18 用户确认，摄影需要）：
+
+- runner 注入 `borrow / give_back` 回调；借不到或借窗超时抛 `WindowNotReady`，runner 照常回队尾，
+  已存的确认点保留，下次从该步继续。
+- 块内 `ctx.shop_id` 可用、`ctx.browser` 可用、`ctx.debug_port()` 可用；块外 `ctx.shop_id` 为 None。
+- 块内再嵌套 `ctx.window()` 抛 `RuntimeError`。
+- `needs_window=true` 的员工（runner 已整段借好）调用 `ctx.window()` 时直接返回现有 shop_id，不重复借。
+- 块内异常（含取消）照样归还窗口；`give_back` 失败只记日志，不改变已定的结果。
+
+验收：`tests/test_ctx.py` 的 C01–C21，其中任务 05 新增 C15（脚本转发 / 无回调报错）、
+C16（工具转发 + `browser.*` 带 shop_id + 只读重试）、C17（services 注入）、
+C18（块内借、块后还、禁止嵌套）、C19（借不到抛 WindowNotReady）、
+C20（已借好不重复借）、C21（块外 debug_port 报错）；runner 侧见 R19/R19b。
 
 ---
 

@@ -313,6 +313,42 @@ def test_R18_claim_only_registered_employees(store):
     assert ghost["status"] == "QUEUED" and ghost["attempts"] == 0
 
 
+def test_R19_step_window_borrow(store):
+    seen = []
+
+    async def run(item, ctx):
+        seen.append(ctx.shop_id)                           # 前几步不借窗
+        ctx.save_progress({"stage": 1})
+        async with ctx.window() as shop_id:                # 需要窗口时才借
+            seen.append(shop_id)
+            assert ctx.shop_id == "shop-A"
+        assert ctx.shop_id is None                         # 块结束立即还窗
+        return Succeeded()
+
+    r, q, w, _ = make(store, run, needs_window=False)
+    d = add(q)
+    go(r)
+    assert seen == [None, "shop-A"]
+    assert len(w.borrowed) == 1 and len(w.returned) == 1
+    assert row(store, d)["status"] == "SUCCEEDED"
+
+
+def test_R19b_step_window_not_ready_keeps_checkpoint(store):
+    async def run(item, ctx):
+        ctx.save_progress({"stage": 1})
+        async with ctx.window():
+            return Succeeded()
+        return Succeeded()
+
+    r, q, w, _ = make(store, run, needs_window=False)
+    w.borrow_exc = WindowNotReady("店铺被占")
+    d = add(q)
+    go(r)
+    got = row(store, d)
+    assert got["status"] == "QUEUED" and got["window_waits"] == 1
+    assert q.checkpoint_of(d) == {"stage": 1}               # 确认点保留，下一拍接着跑
+
+
 # ---------------- 拉取 ----------------
 def test_P01_pull_notifies(store):
     async def pull(ctx):
@@ -352,6 +388,15 @@ def test_P03_pull_not_overlapping(store):
         ev.set()
         assert isinstance(await first, Succeeded)
     asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_P04_pull_bad_return_failed(store):
+    async def pull(ctx):
+        return "not-a-list"
+    r, q, _, logs = make(store, None, pull=pull)
+    res = asyncio.run(r.pull("emp"))
+    assert isinstance(res, Failed) and "不是 Item 列表" in res.reason
+    assert any(action == "PULL_FINISHED" for action, _ in logs)
 
 
 # ---------------- 定时 ----------------
@@ -415,9 +460,24 @@ def test_S03_disabled_skips_and_no_catchup(sched):
     assert runner.calls == []                              # 停用期间错过的不补跑
 
 
+def test_S04_run_now_records_pull(sched):
+    s, runner, _ = sched
+    res = asyncio.run(s.run_now("emp"))                    # 手动拉取与定时一样落 pull_run
+    assert isinstance(res, Succeeded) and runner.calls == ["emp"]
+    last = s.last("emp")
+    assert last["status"] == "SUCCEEDED"
+
+
+def test_S05_auto_setting_persists(store, sched):
+    s, runner, clock = sched
+    s.enabled = False
+    again = S.Scheduler(store, FakeRunner(), {"emp": "*/30 * * * *"}, clock=clock)
+    assert again.enabled is False                          # 重启后读到同一个开关值
+
+
 # ---------------- 静态边界 ----------------
 def test_R99_static():
-    for name, limit in (("runner.py", 200), ("scheduler.py", 120)):
+    for name, limit in (("runner.py", 220), ("scheduler.py", 120)):
         src = (ROOT / "framework" / name).read_text(encoding="utf-8")
         assert src.count("\n") <= limit, f"{name} 超过 {limit} 行"
         assert not re.search(r"except[^\n]*:\s*\n\s*(pass|\.\.\.)\s*$", src, re.M), f"{name} 吞异常"

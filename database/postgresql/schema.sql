@@ -3,93 +3,6 @@ CREATE TABLE IF NOT EXISTS platform_setting (
     value TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS task_info (
-    id BIGSERIAL PRIMARY KEY,
-    name TEXT NOT NULL,
-    employee_key TEXT NOT NULL DEFAULT '',
-    input_data TEXT NOT NULL DEFAULT '{}',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    timeout_seconds DOUBLE PRECISION NOT NULL DEFAULT 3600,
-    resume_enabled INTEGER NOT NULL DEFAULT 0,
-    manifest_ref TEXT,
-    handler TEXT NOT NULL,
-    sync_data TEXT,
-    created_at DOUBLE PRECISION NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS retry_budget (
-    id BIGSERIAL PRIMARY KEY, retry_limit INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS work_request (
-    id BIGSERIAL PRIMARY KEY, kind TEXT NOT NULL,
-    task_id BIGINT REFERENCES task_info(id), execution_id BIGINT,
-    root_id BIGINT, previous_request_id BIGINT, parent_attempt_id BIGINT, budget_id BIGINT NOT NULL REFERENCES retry_budget(id),
-    source TEXT NOT NULL DEFAULT 'manual', operation_key TEXT UNIQUE,
-    input_hash TEXT NOT NULL, run_input TEXT NOT NULL DEFAULT '{}', policy TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'QUEUED', wait_reason TEXT, ready_at DOUBLE PRECISION,
-    created_at DOUBLE PRECISION NOT NULL, dispatched_at DOUBLE PRECISION, last_execution_id BIGINT, last_attempt_id BIGINT,
-    version INTEGER NOT NULL DEFAULT 0, control INTEGER NOT NULL DEFAULT 0,
-    result_data TEXT, error_data TEXT
-);
-CREATE TABLE IF NOT EXISTS work_attempt (
-    id BIGSERIAL PRIMARY KEY, request_id BIGINT NOT NULL REFERENCES work_request(id),
-    executor TEXT NOT NULL, status TEXT NOT NULL, execution_id BIGINT,
-    started_at DOUBLE PRECISION NOT NULL, finished_at DOUBLE PRECISION, stop_confirmed_at DOUBLE PRECISION,
-    result_data TEXT, error_data TEXT
-);
-CREATE TABLE IF NOT EXISTS control_command (
-    id BIGSERIAL PRIMARY KEY, kind TEXT NOT NULL, target_id BIGINT, status TEXT NOT NULL,
-    created_at DOUBLE PRECISION NOT NULL, finished_at DOUBLE PRECISION, error_data TEXT
-);
-
-CREATE TABLE IF NOT EXISTS execution_info (
-    id BIGSERIAL PRIMARY KEY,
-    task_id BIGINT REFERENCES task_info(id),
-    request_id BIGINT NOT NULL REFERENCES work_request(id),
-    status TEXT NOT NULL DEFAULT 'STARTING',
-    wait_reason TEXT,
-    waiting_since DOUBLE PRECISION,
-    run_input TEXT NOT NULL DEFAULT '{}',
-    runtime_data TEXT NOT NULL DEFAULT '{}',
-    result_data TEXT,
-    resume_data TEXT,
-    skill_content TEXT,
-    timer_started_at DOUBLE PRECISION,
-    timer_stopped_at DOUBLE PRECISION,
-    started_at DOUBLE PRECISION,
-    finished_at DOUBLE PRECISION,
-    pause_reason TEXT,
-    stop_requested_at DOUBLE PRECISION,
-    stop_confirmed_at DOUBLE PRECISION,
-    error_message TEXT,
-    timeout_seconds DOUBLE PRECISION NOT NULL DEFAULT 3600,
-    resume_enabled INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS resource_info (
-    id BIGSERIAL PRIMARY KEY,
-    shop_id TEXT NOT NULL UNIQUE,
-    status TEXT NOT NULL DEFAULT 'CLOSED',
-    window_ref TEXT,
-    blocked INTEGER NOT NULL DEFAULT 0,
-    last_checked_at DOUBLE PRECISION,
-    error_message TEXT
-);
-
-CREATE TABLE IF NOT EXISTS resource_lease (
-    id BIGSERIAL PRIMARY KEY,
-    execution_id BIGINT NOT NULL REFERENCES execution_info(id),
-    resource_id BIGINT REFERENCES resource_info(id),
-    shop_id TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'OPENING',
-    requested_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    acquired_at DOUBLE PRECISION,
-    expires_at DOUBLE PRECISION,
-    released_at DOUBLE PRECISION,
-    error_message TEXT,
-    window_ref TEXT
-);
-
 CREATE TABLE IF NOT EXISTS execution_log (
     id BIGSERIAL PRIMARY KEY,
     task_id BIGINT,
@@ -149,16 +62,6 @@ CREATE TABLE IF NOT EXISTS tool_call_log (
     content TEXT NOT NULL DEFAULT '',
     occurred_at DOUBLE PRECISION NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS request_queue ON work_request(status, ready_at, created_at, id);
-
-CREATE INDEX IF NOT EXISTS execution_task ON execution_info(task_id, status);
-
-CREATE INDEX IF NOT EXISTS lease_queue ON resource_lease(status, requested_at, id);
-
-CREATE UNIQUE INDEX IF NOT EXISTS lease_shop_owner ON resource_lease(shop_id) WHERE status IN ('OPENING','ACTIVE','CLOSING','UNKNOWN');
-
-CREATE UNIQUE INDEX IF NOT EXISTS lease_execution_owner ON resource_lease(execution_id) WHERE status IN ('OPENING','ACTIVE','CLOSING','UNKNOWN');
 
 CREATE INDEX IF NOT EXISTS execution_log_execution_time ON execution_log(execution_id, occurred_at, id);
 
@@ -441,7 +344,31 @@ CREATE TABLE IF NOT EXISTS store_info (
     seen_at DOUBLE PRECISION NOT NULL
 );
 
--- 明细任务：一条业务明细一行。队列与状态只由 workqueue/repository.py 写。
+-- framework 表：结构与 framework 各模块的 SCHEMA 一致。
+-- SQLite 启动时由模块 SCHEMA 建表；PostgreSQL 的 SQLite 方言 DDL 不能直接执行，DDL 放在这里。
+CREATE TABLE IF NOT EXISTS resource_info (
+    id BIGSERIAL PRIMARY KEY,
+    shop_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'CLOSED',
+    window_ref TEXT,
+    last_checked_at DOUBLE PRECISION,
+    error_message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS resource_lease (
+    id BIGSERIAL PRIMARY KEY,
+    run_id BIGINT NOT NULL,
+    shop_id TEXT NOT NULL,
+    resource_id BIGINT NOT NULL REFERENCES resource_info(id),
+    status TEXT NOT NULL DEFAULT 'OPENING',
+    window_ref TEXT,
+    requested_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    acquired_at DOUBLE PRECISION,
+    expires_at DOUBLE PRECISION,
+    released_at DOUBLE PRECISION,
+    error_message TEXT
+);
+
 CREATE TABLE IF NOT EXISTS detail_task (
     id BIGSERIAL PRIMARY KEY,
     employee_key TEXT NOT NULL,
@@ -451,20 +378,23 @@ CREATE TABLE IF NOT EXISTS detail_task (
     shop_id TEXT NOT NULL DEFAULT '',
     payload TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'QUEUED',
-    queue_seq INTEGER NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
+    queue_seq BIGINT NOT NULL,
+    attempts BIGINT NOT NULL DEFAULT 0,
     last_result TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL DEFAULT '',
-    requeue_count INTEGER NOT NULL DEFAULT 0,
+    window_waits BIGINT NOT NULL DEFAULT 0,
+    transient_rounds BIGINT NOT NULL DEFAULT 0,
+    dirty BIGINT NOT NULL DEFAULT 0,
+    round_start_run_id BIGINT NOT NULL DEFAULT 0,
     next_at DOUBLE PRECISION,
     created_at DOUBLE PRECISION NOT NULL,
     updated_at DOUBLE PRECISION NOT NULL,
     UNIQUE(employee_key, business_key)
 );
+
 CREATE INDEX IF NOT EXISTS detail_task_queue ON detail_task(status, next_at, queue_seq);
 CREATE INDEX IF NOT EXISTS detail_task_employee ON detail_task(employee_key, status);
 
--- 批次：一次运行一行；中断只打标记，不是结果。
 CREATE TABLE IF NOT EXISTS detail_run (
     id BIGSERIAL PRIMARY KEY,
     detail_task_id BIGINT NOT NULL REFERENCES detail_task(id),
@@ -478,4 +408,18 @@ CREATE TABLE IF NOT EXISTS detail_run (
     checkpoint TEXT NOT NULL DEFAULT '{}',
     execution_id BIGINT
 );
+
 CREATE INDEX IF NOT EXISTS detail_run_task ON detail_run(detail_task_id, id);
+
+CREATE TABLE IF NOT EXISTS pull_run (
+    id BIGSERIAL PRIMARY KEY,
+    employee_key TEXT NOT NULL,
+    started_at DOUBLE PRECISION NOT NULL,
+    finished_at DOUBLE PRECISION,
+    status TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS pull_run_employee ON pull_run(employee_key, id);
+
