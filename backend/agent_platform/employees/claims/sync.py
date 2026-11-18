@@ -8,7 +8,7 @@ import json
 import time
 
 from . import client, repository, rules
-from ...workqueue import enqueue
+from ...workqueue import notify
 
 
 def register(manager):
@@ -27,7 +27,9 @@ def register(manager):
                     outcome = repository.upsert_source(manager, _values(record), now)
                     case = repository.by_source(manager, record["sourceClaimId"])
                     if case is not None:
-                        enqueue(manager, "claims", str(case["id"]), {"claim_id": str(case["id"])})
+                        notify(manager, "claims", str(case["id"]),
+                               label=f"索赔 {case['source_claim_id']}", sid=case["sid"],
+                               payload={"claim_id": str(case["id"])})
                     added += outcome == "added"
                     updated += outcome == "updated"
                     unchanged += outcome == "unchanged"

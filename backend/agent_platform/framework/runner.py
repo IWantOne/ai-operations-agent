@@ -1,0 +1,196 @@
+"""主循环：领明细、借窗、跑员工、结算（spec §5 与任务 04 定稿）。
+
+结算只认 spec 那张表：未提交的窗口/临时故障回队尾，已提交的一律交人核对；
+停机取消不结算、留 RUNNING 给 recover，窗口照还。give_back 失败只记日志，
+不改已定的结果——这是 runner 唯一允许"捕获后记日志、不抛出"的位置。
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
+
+from .ctx import Ctx
+from .queue import Claim, DetailQueue
+from .results import (Failed, Item, NeedsReview, Result, Succeeded, Transient,
+                      WindowNotReady)
+
+
+@dataclass(frozen=True)
+class Employee:
+    """员工：拉取只通知，处理一条明细一个批次。"""
+    key: str
+    pull: Callable[[Ctx], Awaitable[list[Item]]]
+    run: Callable[[Item, Ctx], Awaitable[Result]]
+    needs_window: bool = True
+
+
+def _status_of(result: Result) -> str:
+    if isinstance(result, Succeeded):
+        return "SUCCEEDED"
+    if isinstance(result, Failed):
+        return "FAILED"
+    return "NEEDS_REVIEW"
+
+
+class Runner:
+    """主循环。queue 只需 claim/finish/requeue/checkpoint/notify；windows 只需 shop_of/borrow/give_back。"""
+
+    def __init__(self, queue: DetailQueue, windows: Any,
+                 employees: dict[str, Employee], *, concurrency: int,
+                 detail_timeout: float, borrow_timeout: float, lease_seconds: float,
+                 pull_timeout: float, tool: Callable[..., Awaitable[Any]] | None = None,
+                 log: Callable[[str, dict], None] | None = None,
+                 sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> None:
+        if detail_timeout + borrow_timeout >= lease_seconds:
+            raise ValueError(
+                f"detail_timeout + borrow_timeout 必须小于 lease_seconds："
+                f"{detail_timeout} + {borrow_timeout} >= {lease_seconds}，"
+                "员工还没跑完窗口就可能被回收")
+        self.queue = queue
+        self.windows = windows
+        self.employees = employees
+        self.concurrency = concurrency
+        self.detail_timeout = detail_timeout
+        self.borrow_timeout = borrow_timeout
+        self.lease_seconds = lease_seconds
+        self.pull_timeout = pull_timeout
+        self.tool = tool
+        self.log = log
+        self.sleep = sleep
+        self._tasks: set[asyncio.Task] = set()
+        self._pulling: set[str] = set()
+
+    # ---------- 主循环 ----------
+
+    async def tick(self) -> list[asyncio.Task]:
+        claims = self.queue.claim(self.concurrency, self.windows.shop_of,
+                                  employees=set(self.employees))
+        tasks = []
+        for claim in claims:
+            task = asyncio.create_task(self._run_one(claim))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            tasks.append(task)
+        return tasks
+
+    async def drain(self) -> None:
+        while self._tasks:
+            await asyncio.gather(*tuple(self._tasks))
+
+    async def _run_one(self, claim: Claim) -> None:
+        employee = self.employees[claim.employee]
+        progress = self.queue.checkpoint_of(claim.detail_id)
+        if progress.get("_submitted") is True:
+            self._settle(claim, NeedsReview("上次已提交，结果未确认，请人工核对"))
+            return
+        ctx: Ctx | None = None
+        lease: Any = None
+        limit: Any = None
+        try:
+            if employee.needs_window:
+                lease = await self._borrow(claim)
+            ctx = Ctx(item=Item(claim.business_key, claim.sid, claim.payload),
+                      shop_id=lease.shop_id if lease is not None else None,
+                      tool=self.tool, log_writer=self.log,
+                      checkpoint=lambda value: self.queue.checkpoint(claim.run_id, value),
+                      sleep=self.sleep, progress=progress)
+            async with asyncio.timeout(self.detail_timeout) as limit:
+                result = await employee.run(ctx.item, ctx)
+            self._settle(claim, result)
+        except asyncio.CancelledError:
+            raise
+        except WindowNotReady as exc:
+            self._requeue(claim, ctx, "WINDOW", exc)
+        except Transient as exc:
+            self._requeue(claim, ctx, "TRANSIENT", exc)
+        except TimeoutError as exc:
+            if limit is not None and limit.expired():
+                self._fail(claim, ctx, Failed(f"明细超时 {self.detail_timeout} 秒"))
+            else:
+                self._fail(claim, ctx, Failed(f"{type(exc).__name__}: {exc}"))
+        except Exception as exc:
+            self._fail(claim, ctx, Failed(f"{type(exc).__name__}: {exc}"))
+        finally:
+            if lease is not None:
+                await self._give_back(claim, lease)
+
+    async def _borrow(self, claim: Claim) -> Any:
+        try:
+            async with asyncio.timeout(self.borrow_timeout):
+                return await self.windows.borrow(claim.run_id, claim.sid)
+        except TimeoutError as exc:
+            raise WindowNotReady(f"借窗超时 {self.borrow_timeout} 秒") from exc
+
+    async def _give_back(self, claim: Claim, lease: Any) -> None:
+        try:
+            await self.windows.give_back(lease)
+        except Exception as exc:
+            self._log("WINDOW_GIVE_BACK_FAILED",
+                      {**self._brief(claim), "lease_id": lease.id, "shop_id": lease.shop_id,
+                       "error": f"{type(exc).__name__}: {exc}"})
+
+    # ---------- 拉取 ----------
+
+    async def pull(self, key: str) -> Result:
+        employee = self.employees[key]
+        if key in self._pulling:
+            return Failed("上一次拉取尚未结束，本次跳过")
+        self._pulling.add(key)
+        try:
+            ctx = Ctx(item=None, shop_id=None, tool=self.tool, log_writer=self.log)
+            try:
+                async with asyncio.timeout(self.pull_timeout) as limit:
+                    items = await employee.pull(ctx)
+            except TimeoutError as exc:
+                result: Result = (Failed(f"拉取超时 {self.pull_timeout} 秒")
+                                  if limit.expired()
+                                  else Failed(f"{type(exc).__name__}: {exc}"))
+            except Exception as exc:
+                result = Failed(f"{type(exc).__name__}: {exc}")
+            else:
+                for item in items:
+                    self.queue.notify(key, item.business_key, sid=item.sid,
+                                      payload=item.payload)
+                result = Succeeded(f"{len(items)} 条")
+        finally:
+            self._pulling.discard(key)
+        self._log("PULL_FINISHED", {"employee": key, "status": _status_of(result),
+                                    "reason": getattr(result, "reason", ""),
+                                    "evidence": getattr(result, "evidence", "")})
+        return result
+
+    # ---------- 结算 ----------
+
+    def _settle(self, claim: Claim, result: Any) -> None:
+        if not isinstance(result, (Succeeded, Failed, NeedsReview)):
+            result = Failed(f"run 返回值不是三种结果：{type(result).__name__}")
+        self.queue.finish(claim.run_id, result)
+        self._log("DETAIL_FINISHED", {**self._brief(claim), "status": _status_of(result),
+                                      "reason": getattr(result, "reason", ""),
+                                      "evidence": getattr(result, "evidence", "")})
+
+    def _requeue(self, claim: Claim, ctx: Ctx | None, kind: str,
+                 exc: BaseException) -> None:
+        if self._submitted(ctx):
+            self._settle(claim, NeedsReview(f"{type(exc).__name__}: {exc}"))
+            return
+        self.queue.requeue(claim.run_id, kind=kind, reason=str(exc))
+        self._log("DETAIL_REQUEUED", {**self._brief(claim), "kind": kind,
+                                      "reason": str(exc)})
+
+    def _fail(self, claim: Claim, ctx: Ctx | None, result: Failed) -> None:
+        self._settle(claim, NeedsReview(result.reason) if self._submitted(ctx) else result)
+
+    @staticmethod
+    def _submitted(ctx: Ctx | None) -> bool:
+        return ctx is not None and ctx.submitted
+
+    def _log(self, action: str, content: dict) -> None:
+        if self.log is not None:
+            self.log(action, content)
+
+    @staticmethod
+    def _brief(claim: Claim) -> dict:
+        return {"employee": claim.employee, "detail_id": claim.detail_id,
+                "run_id": claim.run_id, "business_key": claim.business_key}

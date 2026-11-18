@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8">
+<style>
+body{background:var(--color-bg);font-family:var(--font-sans);color:var(--color-text);margin:0;padding:24px}
+h1{font-size:22px;margin:0 0 4px}.sub{color:var(--color-text-secondary);font-size:13px;margin-bottom:18px}
+h2{font-size:15px;margin:26px 0 10px}
+.cmp{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.col{background:var(--color-bg-secondary);border:1px solid var(--color-border-light);border-radius:var(--radius-md);padding:14px}
+.col h3{margin:0 0 10px;font-size:14px}
+.col.now h3{color:var(--color-warning-dark)}.col.ideal h3{color:var(--color-success-dark)}
+.chain{display:flex;flex-direction:column;gap:4px;font-size:12px}
+.s{padding:6px 9px;border-radius:var(--radius-sm);border:1px solid var(--color-border)}
+.s.q{background:var(--color-warning-bg);border-color:var(--color-warning-border)}
+.s.g{background:var(--color-success-bg);border-color:var(--color-success-border)}
+.a{color:var(--color-text-muted);text-align:center;font-size:11px;line-height:1}
+.tree{font-family:var(--font-mono);font-size:12px;line-height:1.7;background:var(--color-code-bg);border:1px solid var(--color-code-border);border-radius:var(--radius-md);padding:14px;white-space:pre;overflow-x:auto}
+.tree .c{color:var(--color-text-muted)}.tree .fix{color:var(--color-error-dark);font-weight:600}.tree .emp{color:var(--color-success-dark);font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.st{background:var(--color-bg-secondary);border:1px solid var(--color-border-light);border-radius:var(--radius-md);padding:12px}
+.st .k{font-size:12px;color:var(--color-text-muted)}
+.st .v{font-size:15px;margin-top:4px}.st .v b{font-family:var(--font-mono);font-size:22px}
+.st .v s{color:var(--color-text-muted);font-family:var(--font-mono)}
+table{width:100%;border-collapse:collapse;font-size:12.5px;background:var(--color-bg-secondary);border-radius:var(--radius-md);overflow:hidden}
+th{text-align:left;color:var(--color-text-muted);font-weight:500;padding:8px 10px;border-bottom:1px solid var(--color-border)}
+td{padding:8px 10px;border-bottom:1px solid var(--color-border-light);vertical-align:top}
+code{font-family:var(--font-mono);font-size:11.5px;background:var(--color-code-bg);padding:1px 4px;border-radius:4px}
+.tag{font-size:11px;padding:1px 7px;border-radius:var(--radius-pill);white-space:nowrap}
+.keep{background:var(--color-success-bg);color:var(--color-success-dark)}
+.move{background:var(--color-info-bg);color:var(--color-info-text)}
+.del{background:var(--color-error-bg);color:var(--color-error-dark)}
+.note{font-size:12px;color:var(--color-text-muted);margin-top:12px;line-height:1.6}
+</style></head><body>
+<h1>理想地图：按你的《员工、阶段、任务模型》</h1>
+<div class="sub">和现状地图对照看。目标：稳定按步骤走、出问题一眼看到、能快速找到代码</div>
+
+<h2>① 关键数字对比</h2>
+<div class="stats">
+<div class="st"><div class="k">框架代码</div><div class="v"><s>≈3700</s> → <b>≈900</b> 行</div></div>
+<div class="st"><div class="k">一条明细的排队次数</div><div class="v"><s>5+</s> → <b>1</b> 次</div></div>
+<div class="st"><div class="k">队列 / 通道</div><div class="v"><s>3 套 / 6 条</s> → <b>1 套</b></div></div>
+<div class="st"><div class="k">新员工要写的文件</div><div class="v"><s>5–10</s> → <b>2</b> 个</div></div>
+</div>
+<div class="note">理想框架的行数是估算：workqueue + resources + scheduler 现有约 880 行，加一个很薄的 runner。</div>
+
+<h2>② 一条明细怎么走</h2>
+<div class="cmp">
+<div class="col now"><h3>现在（14 步，5 次额外排队）</h3><div class="chain">
+<div class="s">scheduler 定时</div><div class="a">↓</div>
+<div class="s q">task.run 请求排队 → dispatcher 放行</div><div class="a">↓</div>
+<div class="s">员工.pull → 入队</div><div class="a">↓</div>
+<div class="s">pump 领取</div><div class="a">↓</div>
+<div class="s q">detail.run 请求排队 → dispatcher 放行</div><div class="a">↓</div>
+<div class="s">员工.item</div><div class="a">↓</div>
+<div class="s q">ziniao.acquire 请求排队 → 开窗</div><div class="a">↓</div>
+<div class="s q">tool.call 请求排队 × N</div><div class="a">↓</div>
+<div class="s q">ziniao.release 请求排队 → 关窗</div><div class="a">↓</div>
+<div class="s">结算</div>
+</div></div>
+<div class="col ideal"><h3>理想（6 步，只排一次队）</h3><div class="chain">
+<div class="s g">① scheduler 定时 → 直接调用 <code>员工.pull()</code></div><div class="a">↓ 返回明细列表</div>
+<div class="s g">② queue.notify：新的或有变化的明细进队尾，然后拉取结束</div><div class="a">↓</div>
+<div class="s g">③ queue 领取：最多 5 条，同一店铺只跑 1 条</div><div class="a">↓</div>
+<div class="s g">④ window.borrow(sid)：借不到就回队尾，立刻让出名额</div><div class="a">↓</div>
+<div class="s g">⑤ <code>员工.run(明细, ctx)</code>：直接调用 browser 等工具，不排队</div><div class="a">↓</div>
+<div class="s g">⑥ window.return + 结算：成功 / 失败 / 需人工，写一句原因</div>
+</div></div>
+</div>
+<div class="note">理想链路中唯一的排队是第 ③ 步的明细队列。拉取不用排队：同一个拉取任务同时只允许跑一个，用一个锁就够了。</div>
+
+<h2>③ 理想目录（找代码就看这里）</h2>
+<div class="tree"><span class="fix">framework/                  ← 固定骨架，AI 不许改（改了测试会挂）</span>
+  queue.py        <span class="c"># 明细队列：notify / claim / finish / requeue / recover   (← 现 workqueue)</span>
+  window.py       <span class="c"># 紫鸟窗口：borrow / return / inspect / reclaim           (← 现 resources)</span>
+  scheduler.py    <span class="c"># 只做一件事：到点调用 pull                                (← 现 scheduler)</span>
+  runner.py       <span class="c"># 主循环：领明细 → 借窗 → 调 run → 还窗 → 结算；重启时恢复</span>
+  ctx.py          <span class="c"># 给员工用的接口：browser / log / checkpoint / human</span>
+  results.py      <span class="c"># 三种结果 + 一个"窗口没准备好"异常，别的都不许有</span>
+<span class="emp">employees/&lt;员工&gt;/            ← AI 主要在这里干活</span>
+  pull.py         <span class="c"># def pull(ctx) -> list[明细]</span>
+  run.py          <span class="c"># def run(明细, ctx) -> Succeeded | Failed(原因) | NeedsReview(原因)</span>
+  steps/          <span class="c"># 可选：业务步骤（摄影 s1~s7 放这里）</span>
+  manifest.json   <span class="c"># 定时、并发上限</span>
+connectors/  tools/       <span class="c"># 外部对接，原样保留</span>
+database/  api/           <span class="c"># 保留；api 只读 queue 和 window 两张表</span>
+tests/                    <span class="c"># 判断对错，AI 说了不算</span>
+  test_framework.py       <span class="c"># 约 15 条：5 条并发、同店铺串行、回队尾、重启续跑、失败不自动重跑…</span>
+  test_employees.py       <span class="c"># 每个员工都有 pull 和 run，签名正确</span></div>
+
+<h2>④ 现有模块的去向</h2>
+<table>
+<tr><th>现在</th><th>去向</th><th>说明</th></tr>
+<tr><td><code>workqueue</code></td><td><span class="tag keep">保留</span></td><td>改名为 framework/queue.py，逻辑基本不动</td></tr>
+<tr><td><code>resources</code></td><td><span class="tag keep">保留</span></td><td>改名为 framework/window.py；删掉无超时的循环，借不到窗口时抛"窗口没准备好"</td></tr>
+<tr><td><code>scheduler</code></td><td><span class="tag keep">保留</span></td><td>直接调用 pull，不再提交 task.run</td></tr>
+<tr><td><code>employees/*</code></td><td><span class="tag move">整理</span></td><td>每个员工收拢成 pull + run。现在的 item、check、submit 等合进 run 或放进 steps/</td></tr>
+<tr><td><code>connectors · tools · database</code></td><td><span class="tag keep">保留</span></td><td>不动</td></tr>
+<tr><td><code>executions/context.py</code></td><td><span class="tag move">精简</span></td><td>改成 framework/ctx.py，只留 browser、log、checkpoint、human</td></tr>
+<tr><td><code>queueing</code>（约 1100 行）</td><td><span class="tag del">删除</span></td><td>9 种请求、6 条通道、重试预算、控制命令都不要了。职责换成 runner.py，约 150 行</td></tr>
+<tr><td><code>runtime</code>（约 460 行）</td><td><span class="tag del">大部分删</span></td><td>只有摄影脚本需要管理进程，留一个函数</td></tr>
+<tr><td><code>settings</code>（约 610 行）</td><td><span class="tag move">精简</span></td><td>只留：并发上限、单条明细超时、窗口租约时长、紫鸟连接</td></tr>
+<tr><td><code>tasks · skills · executions/status.py</code></td><td><span class="tag del">删除</span></td><td>任务就是员工的 pull，不需要另外定义；业务状态放回各员工目录</td></tr>
+<tr><td>空文件、<code>work_item</code> 表</td><td><span class="tag del">删除</span></td><td>残留</td></tr>
+</table>
+
+<h2>⑤ 自动重试（只在明细处理中）</h2>
+<table>
+<tr><th>场景</th><th>例子</th><th>处理</th></tr>
+<tr><td>拉取任务</td><td>智易飞同步 502、SSL 断开</td><td><span class="tag del">不重试</span> 记失败，等下一次定时</td></tr>
+<tr><td>明细里的只读调用</td><td>请求领星、读页面、查状态</td><td><span class="tag keep">当场重试</span> 最多 3 次，间隔 2s / 5s / 15s</td></tr>
+<tr><td>当场重试后仍失败</td><td>领星一直超时</td><td><span class="tag move">回队尾</span> 等 1 / 5 / 15 分钟，最多 3 轮；还不行记失败，原因写明已重试</td></tr>
+<tr><td>提交类动作</td><td>提交申诉、提交索赔、回传结果</td><td><span class="tag del">不重试</span> 确认点之后超时记需人工</td></tr>
+</table>
+<div class="note">临时问题的清单由框架固定：超时、连接被拒绝/重置、SSL 断开、HTTP 502/503/504。员工调用时标"只读"才会重试，不标默认不重试。代码位置：当场重试在 <code>connectors/</code> 的统一调用函数；回队尾计数在 <code>framework/queue.py</code>，和"窗口没准备好"分开计。</div>
+
+<h2>⑥ 对照你的四个目标</h2>
+<table>
+<tr><th>目标</th><th>理想结构怎么保证</th></tr>
+<tr><td>每天稳定把活干完</td><td>只有一处排队，网络抖动自动重试，停下的原因只剩：结果、回队尾、超时。重启后从确认点接着跑</td></tr>
+<tr><td>出错一眼看到</td><td>首页一个数字："失败或需人工 N 条"。每条明细只有一个状态和一句原因，点进去能看到所有批次</td></tr>
+<tr><td>窗口不冲突、不残留</td><td>只有 runner 能借窗和还窗，员工碰不到；借不到就回队尾，不在原地等</td></tr>
+<tr><td>加新员工很快</td><td>写两个函数，测试通过就能上线，不需要懂框架</td></tr>
+</table>
+<div class="note">这是目标图，不是施工方案。真要迁移，建议分 3 步，每一步都能单独跑起来：① 先写测试，把现在的行为固定下来；② 新增 runner，员工逐个从 queueing 切换到 runner；③ 全部切换完后删掉 queueing 等模块。</div>
+</body></html>

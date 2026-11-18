@@ -10,6 +10,10 @@ class WindowLost(RuntimeError):
     pass
 
 
+class WindowUnavailable(RuntimeError):
+    """窗口或店铺身份未就绪：明细回队尾，不写结果。"""
+
+
 @dataclass
 class Job:
     run: Callable
@@ -41,6 +45,9 @@ class ExecutionContext:
 
     @property
     def progress(self):
+        if self.__row["task_id"] is None:
+            from ..workqueue import checkpoint_of
+            return checkpoint_of(self.__controller, int(self.input["run_id"]))
         return json.loads(self.__row["resume_data"] or "{}")
 
     @property
@@ -49,9 +56,14 @@ class ExecutionContext:
 
     @property
     def task_id(self):
-        return int(self.__row["task_id"])
+        value = self.__row["task_id"]
+        return int(value) if value is not None else None
 
     def save_progress(self, value):
+        if self.__row["task_id"] is None:
+            from ..workqueue import checkpoint
+            checkpoint(self.__controller, int(self.input["run_id"]), value)
+            return
         if not self.__row["resume_enabled"]:
             raise ValueError("Checkpoint continuation is not enabled for this execution")
         self.__controller.store.update("execution_info", self.id, resume_data=json.dumps(value))
@@ -78,7 +90,12 @@ class ExecutionContext:
         s._log(self.id, "window_wait", {"shop_id": shop_id})
         try:
             rid = s.submit_work("ziniao.acquire", {"shop_id": shop_id}, parent_attempt_id=self.attempt_id, execution_id=self.id)
-            lease = await s.wait(rid, checkpoint=self.checkpoint)
+            try:
+                lease = await s.wait(rid, checkpoint=self.checkpoint)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                raise WindowUnavailable(f"{type(exc).__name__}: {exc}") from exc
             self.save(lease_id=lease["id"])
             return lease
         finally:
@@ -87,13 +104,20 @@ class ExecutionContext:
             if self.__row["status"] == "RUNNING" and self.__row["request_id"] not in s.stopping:
                 s._resume_timer(self.id)
 
+    def _shop(self, sid):
+        try:
+            return self.__controller.pool.shop_for(sid)
+        except Exception as exc:
+            raise WindowUnavailable(
+                f"sid={sid} 解析店铺失败：{type(exc).__name__}: {exc}") from exc
+
     async def window_for(self, sid):
         """业务只提交店铺 sid；解析成紫鸟账号由资源层负责。"""
-        return await self.window(self.__controller.pool.shop_for(sid))
+        return await self.window(self._shop(sid))
 
     async def step_window(self, sid):
         """step 级窗口会话：同店铺连续 step 复用同一个租约。"""
-        shop = self.__controller.pool.shop_for(sid)
+        shop = self._shop(sid)
         session = getattr(self, "_step_session", None)
         if session and session["shop_id"] == shop:
             return session["lease"]
@@ -108,8 +132,7 @@ class ExecutionContext:
 
     async def running_windows(self, sid):
         """该店铺 sid 对应的紫鸟账号当前已在运行的窗口（不是工作台开的）。"""
-        return await self.__controller.pool.running_windows(
-            self.__controller.pool.shop_for(sid))
+        return await self.__controller.pool.running_windows(self._shop(sid))
 
     async def debug_port(self, shop_id):
         """已借窗口的 CDP 调试端口；页面脚本只拿端口，不拿账号密码。"""

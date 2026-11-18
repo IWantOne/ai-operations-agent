@@ -1,19 +1,17 @@
 """Single authority for tasks, external work, control and draining."""
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass
 import json
 import time
 import subprocess
 import weakref
-from typing import Callable
 
 from .dispatcher import Dispatcher
 from .repository import Repository, encode
 from .models import Executor, TERMINAL
 from .lifecycle import finish
 from ..tasks import TaskDefinitions
-from ..executions.context import ExecutionContext
+from ..executions.context import ExecutionContext, WindowUnavailable
 from ..executions import timing
 from ..runtime import ScriptRuntime
 from ..tools import ToolRegistry
@@ -27,16 +25,7 @@ from ..settings.integrations import IntegrationSettings
 from ..logs.errors import exception_details, PersistedFailure
 from ..logs.writer import LogWriter
 from ..skills import load as load_skill
-
-
-# 任务明细只分两类：台账看逐条业务记录，批次看每次执行的结论。
-DETAIL_KINDS = {"cases": "台账", "runs": "批次"}
-
-
-@dataclass(frozen=True)
-class DetailSpec:
-    kind: str
-    provider: Callable
+from .. import workqueue
 
 
 class QueueService:
@@ -66,49 +55,19 @@ class QueueService:
         self.fault = None
         self.errors = OrderedDict()
         self.accepting, self.draining, self.recovered = True, False, True
-        # 员工明细由员工目录自己提供，状态快照不再全量携带业务台账。
-        self.details = {}
-        # 台账行上的业务动作也由员工登记，接口层不再按员工写死分支。
-        self.actions = {}
         self.executors = {
             "control.cancel": Executor(self._cancel_operation, "commands"),
             "task.run": Executor(self._task, "tasks", interruptible=True),
+            "detail.run": Executor(self._detail, "details", interruptible=True),
             "ziniao.acquire": Executor(self._acquire, "ziniao"),
             "ziniao.release": Executor(self._release, "control"),
             "ziniao.inspect": Executor(self._inspect, "control", True),
             "script.run": Executor(self._script, "operations", interruptible=True),
             "tool.call": Executor(self._tool, "operations"),
-            "work_item.run": Executor(self._work_item, "tasks", interruptible=True),
         }
 
     def register(self, *args, **kwargs):
         self.definitions.register(*args, **kwargs)
-
-    def register_detail(self, handler, provider, kind):
-        """按执行函数登记任务明细与展示类型；只在打开任务详情时读取。
-
-        明细属于具体任务：同步、提交、回填看批次结论；处理、核验、审计看逐条台账。
-        """
-        if not isinstance(handler, str) or not handler:
-            raise ValueError("明细必须绑定执行函数")
-        if not callable(provider):
-            raise ValueError("明细读取入口必须可调用")
-        if kind not in DETAIL_KINDS:
-            raise ValueError("明细类型必须是 cases（台账）或 runs（批次）")
-        if handler in self.details:
-            raise ValueError(f"任务明细已登记：{handler}")
-        self.details[handler] = DetailSpec(kind, provider)
-
-    def register_action(self, name, handler):
-        """登记台账行上的业务动作；动作名全局唯一，由员工自己实现取数与提交。"""
-        if not isinstance(name, str) or not name:
-            raise ValueError("业务动作必须有名称")
-        if not callable(handler):
-            raise ValueError("业务动作必须可调用")
-        if name in self.actions:
-            raise ValueError(f"业务动作已登记：{name}")
-        self.actions[name] = handler
-        return handler
 
     def create_task(self, *args, **kwargs):
         return self.definitions.create_task(*args, **kwargs)
@@ -272,31 +231,52 @@ class QueueService:
         inputs = json.loads(row["run_input"])
         return await self.tools.call(inputs["name"], eid, **inputs.get("params", {}))
 
-    async def _work_item(self, row, aid, eid, lease_id):
+    async def _detail(self, row, aid, eid, lease_id):
         inputs = json.loads(row["run_input"])
         employee = str(inputs["employee_key"])
         job = self.jobs.get(f"{employee}.item")
         if job is None:
-            raise ValueError(f"员工条目处理器未注册：{employee}.item")
+            raise ValueError(f"员工明细处理器未注册：{employee}.item")
+        run_id = int(inputs["run_id"])
+        workqueue.attach(self, run_id, eid)
         ctx = ExecutionContext(self, eid, aid)
         ctx.input = {**ctx.input, **inputs}
-        from ..workqueue import set_execution
-        set_execution(self, int(inputs["item_id"]), eid)
-        result = await job.run(ctx)
-        state = result.get("item_state", "DONE") if isinstance(result, dict) else "DONE"
-        from ..workqueue import settle_category
-        category = {"WAITING": "infra", "FAILED": "fatal", "BLOCKED": "unknown"}.get(state)
-        if category:
-            settle_category(self, int(inputs["item_id"]), category,
-                            reason=str(result.get("reason") or ""),
-                            evidence=str(result.get("evidence") or ""),
-                            step=result.get("step"))
-        else:
-            from ..workqueue import settle
-            settle(self, int(inputs["item_id"]), state,
-                   step=result.get("step") if isinstance(result, dict) else None,
-                   reason=str(result.get("reason") or "") if isinstance(result, dict) else "")
+        try:
+            result = await job.run(ctx)
+        except (workqueue.RetryLater, WindowUnavailable) as exc:
+            reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            workqueue.requeue(self, run_id, reason)
+            return {"requeued": True, "reason": reason}
+        if not isinstance(result, dict) or result.get("result") not in workqueue.RESULTS:
+            raise ValueError(f"员工明细结果必须是 {'/'.join(workqueue.RESULTS)}：{result!r}")
         return result
+
+    def _settle_detail(self, row, status, result, evidence):
+        """把一次明细运行的最终事实交给 workqueue；这里不解释业务结果。
+
+        明细已不是 RUNNING 或批次已结束（超时与取消并发、已回队尾）时直接返回，不抛异常。
+        """
+        inputs = json.loads(row["run_input"])
+        detail = workqueue.get(self, int(inputs["detail_id"]))
+        if detail is None or detail["status"] != "RUNNING":
+            return
+        run_id = int(inputs["run_id"])
+        batch = workqueue.batch(self, run_id)
+        if batch is None or batch["status"] != "RUNNING" or batch["finished_at"] is not None:
+            return
+        if isinstance(result, dict) and result.get("requeued") is True:
+            return
+        if status == "SUCCEEDED" and isinstance(result, dict):
+            workqueue.finish(self, run_id, result["result"],
+                             reason=str(result.get("reason") or ""),
+                             evidence=result.get("evidence") or "")
+            return
+        if status == "CANCELLED":
+            workqueue.interrupt(self, int(inputs["detail_id"]),
+                                "服务停止，明细中断回队首")
+            return
+        reason = "运行超时" if status == "TIMEOUT" else str((evidence or {}).get("error") or "执行失败")
+        workqueue.finish(self, run_id, "FAILED", reason=reason, evidence=evidence or {})
 
     def replay_safe(self, row):
         if row["kind"] == "task.run":
@@ -324,7 +304,7 @@ class QueueService:
                 self.errors[rid] = exc
                 confirmed_safe = row["kind"] == "ziniao.acquire" and getattr(exc, "retry_safe", False)
                 evidence, status = exception_details(exc), "TIMEOUT" if isinstance(exc, TimeoutError) else "FAILED"
-                if row["kind"] == "task.run":
+                if row["kind"] in {"task.run", "detail.run"}:
                     self._log(eid, "execution_error", evidence)
                 if row["kind"] in {"script.run", "tool.call"} and not self.replay_safe(row) and not isinstance(exc, (ValueError, KeyError, TimeoutError)):
                     status = "NEEDS_REVIEW"
@@ -356,6 +336,8 @@ class QueueService:
                 status = self.stop_reasons[rid]
             if len(self.errors) > 128:
                 self.errors.popitem(last=False)
+            if row["kind"] == "detail.run":
+                self._settle_detail(row, status, result, evidence)
             finish(self, rid, status, result=result, error=evidence,
                    safe=(self.replay_safe(row) or confirmed_safe) and rid not in self.stopping)
         except Exception as exc:
@@ -522,6 +504,8 @@ class QueueService:
         row = self.execution(eid)
         if not row or row["status"] not in TERMINAL or not row["resume_enabled"]:
             raise ValueError("请选择已结束且启用断点续跑的执行")
+        if row["task_id"] is None:
+            raise ValueError("明细执行没有可续跑的任务")
         inputs = json.loads(row["run_input"])
         inputs.update(_resume_data=json.loads(row["resume_data"] or "{}"), _previous_execution_id=eid)
         return self.submit(row["task_id"], source="continue", input_data=inputs)
@@ -531,7 +515,7 @@ class QueueService:
 
     async def collect_expired(self):
         for request in self.store.all("SELECT id,last_execution_id,kind,run_input FROM work_request "
-                                      "WHERE kind IN ('task.run','work_item.run') AND status='RUNNING'"):
+                                      "WHERE kind IN ('task.run','detail.run') AND status='RUNNING'"):
             if request["id"] not in self.dispatcher.runners:
                 # 请求还挂着 RUNNING，进程里却没有执行体：既不会推进也不会超时，必须当场收尾。
                 self._orphaned(request["id"], request["last_execution_id"], request["kind"],
@@ -570,13 +554,11 @@ class QueueService:
         evidence = {"error": "执行体已不在进程内，未收到完成结果；需核对外部实际结果",
                     "request_id": rid, "execution_id": eid}
         self._log(eid, "execution_orphaned", evidence)
-        if kind == "work_item.run" and run_input:
+        if kind == "detail.run" and run_input:
             try:
                 inputs = json.loads(run_input)
-                from ..workqueue import settle_category
-                settle_category(self, int(inputs["item_id"]), "infra",
-                                reason="执行体丢失，条目退回队列等待重跑",
-                                evidence=json.dumps(evidence, ensure_ascii=False))
+                workqueue.interrupt(self, int(inputs["detail_id"]),
+                                    "执行体丢失，明细中断回队首")
             except Exception as exc:
                 self.system.write("work_commit_error", {"request_id": rid, **exception_details(exc)},
                                   level="ERROR")
@@ -594,8 +576,10 @@ class QueueService:
                          operation_key=f"timeout:{row['last_attempt_id']}", source="timeout")
 
     async def tick(self):
-        self.dispatcher.dispatch()
         await self.collect_expired()
+        if self.recovered and self.accepting and not self.draining:
+            workqueue.tick(self)
+        self.dispatcher.dispatch()
 
     async def recover(self):
         from .recovery import recover
@@ -618,7 +602,7 @@ class QueueService:
             while (self.dispatcher.runners
                    or self.store.one("SELECT id FROM work_request WHERE control=1 AND status IN ('QUEUED','RETRY_WAIT')")
                    # RUNNING 的根请求也要等：没有执行体的会在下一拍被当成孤儿收尾。
-                   or self.store.one("SELECT id FROM work_request WHERE kind='task.run' AND status='RUNNING'")):
+                   or self.store.one("SELECT id FROM work_request WHERE kind IN ('task.run','detail.run') AND status='RUNNING'")):
                 if not expired and time.monotonic() >= deadline:
                     expired = True
                     self.system.write("shutdown_wait_elapsed", {"action": action}, level="WARNING")
@@ -649,16 +633,20 @@ class QueueService:
         is read on demand through the requests / logs endpoints.
         """
         executions = self.store.all(
-            "SELECT * FROM execution_info WHERE status IN ('STARTING','RUNNING','PAUSED') "
-            "OR id IN (SELECT MAX(id) FROM execution_info GROUP BY task_id) ORDER BY id DESC")
+            "SELECT * FROM execution_info WHERE task_id IS NOT NULL AND ("
+            "status IN ('STARTING','RUNNING','PAUSED') OR id IN "
+            "(SELECT MAX(id) FROM execution_info WHERE task_id IS NOT NULL GROUP BY task_id)) "
+            "ORDER BY id DESC")
         for row in executions:
             row["elapsed_seconds"] = timing.elapsed(row["timer_started_at"], row["timer_stopped_at"], self.clock())
         execution_counts = {row["task_id"]: row["total"] for row in self.store.all(
-            "SELECT task_id, COUNT(*) AS total FROM execution_info GROUP BY task_id")}
+            "SELECT task_id, COUNT(*) AS total FROM execution_info "
+            "WHERE task_id IS NOT NULL GROUP BY task_id")}
         requests = self.store.all(
             "SELECT r.*,b.used AS retry_count,b.retry_limit FROM work_request r "
             "JOIN retry_budget b ON b.id=r.budget_id "
-            "WHERE r.status IN ('QUEUED','RETRY_WAIT','RUNNING') ORDER BY r.id DESC")
+            "WHERE r.status IN ('QUEUED','RETRY_WAIT','RUNNING') AND r.task_id IS NOT NULL "
+            "ORDER BY r.id DESC")
         for request in requests:
             if "_sealed" in request["run_input"]:
                 request["run_input"] = json.dumps({"mode": json.loads(request["run_input"]).get("mode")})
@@ -667,6 +655,7 @@ class QueueService:
             "OR id IN (SELECT MAX(id) FROM resource_lease GROUP BY shop_id) ORDER BY id DESC")
         return {"tasks": self.store.all("SELECT * FROM task_info ORDER BY id"), "requests": requests,
                 "executions": executions, "execution_counts": execution_counts,
+                "detail_counts": workqueue.counts(self),
                 "leases": leases,
                 "resources": self.store.all("SELECT * FROM resource_info WHERE status!='CLOSED' ORDER BY id"),
                 "accepting": self.accepting, "draining": self.draining,

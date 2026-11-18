@@ -1,18 +1,22 @@
-"""鐢熸垚娴佺▼锛氱敵璇蜂竴娆＄獥鍙ｏ紝鎸夐『搴忚皟鐢ㄦ楠わ紝鍐欐鏌ョ偣锛屽け璐ュ嵆鍋溿€?
-鍚屼竴 ASIN+搴楅摵+瑙嗛绫诲瀷浣跨敤鍚屼竴涓ǔ瀹氬伐浣滅洰褰曪紱鎵ц閲嶅惎鎴栬嚜鍔ㄩ噸璇曚笉浼氫涪鎺夊凡鍑虹殑棣栧抚銆?绐楀彛鍙湪杩欓噷鐢宠涓€娆★紝鍚庣画姝ラ澶嶇敤鍚屼竴涓?shop_id锛涗笟鍔℃楠や笉瑙ｆ瀽 sid銆佷笉鑷繁寮€绐椼€?"""
+"""生成流程：按步骤顺序执行，窗口按步骤借还，写检查点，失败即停。
+
+同一 ASIN+店铺+视频类型共用一个稳定工作目录；执行重启或重试不丢已出的首帧。
+窗口是步骤的资源：只有需要页面的步骤才借，连续窗口步骤复用同一个租约，
+中间不需要窗口的步骤先把窗口还掉。业务步骤不解析 sid、不自己开窗。
+"""
 from . import artifacts, ledger, preflight
 from .steps import s1_evidence, s2_storyboard, s3_frames, s4_submit, s5_clips, s6_package, s7_report
 
 STEPS = (
-    ("EVIDENCE", s1_evidence),
-    ("STORYBOARD", s2_storyboard),
-    ("FRAMES", s3_frames),
-    ("SUBMITTED", s4_submit),
-    ("CLIPS", s5_clips),
-    ("PACKAGED", s6_package),
-    ("REPORTED", s7_report),
+    ("EVIDENCE", s1_evidence, True),
+    ("STORYBOARD", s2_storyboard, False),
+    ("FRAMES", s3_frames, False),
+    ("SUBMITTED", s4_submit, True),
+    ("CLIPS", s5_clips, True),
+    ("PACKAGED", s6_package, False),
+    ("REPORTED", s7_report, False),
 )
-STAGES = tuple(stage for stage, _ in STEPS)
+STAGES = tuple(stage for stage, _, _ in STEPS)
 
 
 def _save(ctx, stage, task):
@@ -22,7 +26,7 @@ def _save(ctx, stage, task):
 
 async def generate(manager, ctx):
     task = dict(ctx.input.get("task") or {})
-    prior = ctx.input.get("_resume_data")
+    prior = ctx.progress if getattr(ctx, "resumable", False) else {}
     prior = prior if isinstance(prior, dict) else {}
     previous = prior.get("task")
     previous = previous if isinstance(previous, dict) else {}
@@ -33,7 +37,7 @@ async def generate(manager, ctx):
     task["execution_id"] = ctx.id
     for key in ("sid", "asin", "requirement_id"):
         if not task.get(key):
-            raise ValueError(f"鐢熸垚浠诲姟闇€瑕?{key}")
+            raise ValueError(f"生成任务需要 {key}")
     task.setdefault("site", "US")
 
     stage = prior.get("stage")
@@ -48,11 +52,10 @@ async def generate(manager, ctx):
         # 断点指向的九镜脚本已不在工作目录：从商品页证据重新生成，不在缺文件的步骤上硬跑。
         task.pop("storyboard", None)
         skip = 0
-    if start < 3:
-        # 閲嶈瘯/閲嶅惎鏃跺伐浣滅洰褰曢噷宸叉湁涔濋暅鑴氭湰锛氱洿鎺ヨˉ棣栧抚锛屼笉鍐嶉噸澶嶈鍟嗗搧椤靛拰鍐欏垎闀溿€?        if (artifacts.task_dir(task["task_id"]) / "storyboard.json").is_file():
-            if storyboard.is_file():
-                task["storyboard"] = "storyboard.json"
-                skip = 2
+    if skip < 2 and storyboard.is_file():
+        # 工作目录里已有九镜脚本：直接补首帧，不再重复读商品页和写分镜。
+        task["storyboard"] = "storyboard.json"
+        skip = 2
 
     try:
         preflight.check(manager, skip)
@@ -60,32 +63,42 @@ async def generate(manager, ctx):
         ctx.log("video_failed", {"stage": "PREFLIGHT", "reason": str(exc)})
         raise
 
-    if skip < 5:
-        lease = await ctx.step_window(task["sid"])
-        task["shop_id"] = lease["shop_id"]
-
-    for index, (name, module) in enumerate(STEPS):
-        if index < skip:
-            continue
-        _save(ctx, name, task)
-        try:
-            result = await module.run(manager, ctx, task)
-        except Exception as exc:  # noqa: BLE001
-            ctx.log("video_failed", {"stage": name, "reason": f"{type(exc).__name__}: {exc}"})
-            exc.stage = name
-            raise
-        ctx.log("video_step", {"stage": name, "ok": result.get("ok"),
-                               "reason": result.get("reason", "")})
-        if not result.get("ok"):
-            reason = result.get("reason") or "\u672a\u63d0\u4f9b\u539f\u56e0"
-            ctx.log("video_failed", {"stage": name, "reason": reason})
-            error = RuntimeError(name + " \u5931\u8d25\uff1a" + reason)
-            error.stage = name
-            error.result = result
-            raise error
-        task.update(result.get("task") or {})
-        next_stage = STEPS[index + 1][0] if index + 1 < len(STEPS) else "DONE"
-        _save(ctx, next_stage, task)
+    lease = None
+    try:
+        for index, (name, module, needs_window) in enumerate(STEPS):
+            if index < skip:
+                continue
+            if needs_window and lease is None:
+                lease = await ctx.window_for(task["sid"])
+                task["shop_id"] = lease["shop_id"]
+            elif not needs_window and lease is not None:
+                await ctx.release(lease["id"])
+                lease = None
+            _save(ctx, name, task)
+            try:
+                result = await module.run(manager, ctx, task)
+            except Exception as exc:  # noqa: BLE001
+                ctx.log("video_failed", {"stage": name, "reason": f"{type(exc).__name__}: {exc}"})
+                exc.stage = name
+                raise
+            ctx.log("video_step", {"stage": name, "ok": result.get("ok"),
+                                   "reason": result.get("reason", "")})
+            if not result.get("ok"):
+                reason = result.get("reason") or "未提供原因"
+                ctx.log("video_failed", {"stage": name, "reason": reason})
+                error = RuntimeError(name + " 失败：" + reason)
+                error.stage = name
+                error.result = result
+                raise error
+            task.update(result.get("task") or {})
+            next_stage = STEPS[index + 1][0] if index + 1 < len(STEPS) else "DONE"
+            _save(ctx, next_stage, task)
+    finally:
+        if lease is not None:
+            try:
+                await ctx.release(lease["id"])
+            except Exception:
+                pass
 
     ctx.log("video_generated", {"asin": task.get("asin"), "video": task.get("videoUrl", "")})
     return {"ok": True, "video": task.get("videoUrl", "")}
@@ -96,4 +109,3 @@ def register(manager):
         return await generate(manager, ctx)
 
     manager.register("video.generate", handler, restart_safe=True)
-

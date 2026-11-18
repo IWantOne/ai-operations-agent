@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS control_command (
 
 CREATE TABLE IF NOT EXISTS execution_info (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id INTEGER NOT NULL REFERENCES task_info(id),
+    task_id INTEGER REFERENCES task_info(id),
     request_id INTEGER NOT NULL REFERENCES work_request(id),
     status TEXT NOT NULL DEFAULT 'STARTING',
     wait_reason TEXT,
@@ -454,23 +454,41 @@ CREATE TABLE IF NOT EXISTS store_info (
     seen_at REAL NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS work_item (
+-- 明细任务：一条业务明细一行。队列与状态只由 workqueue/repository.py 写。
+CREATE TABLE IF NOT EXISTS detail_task (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     employee_key TEXT NOT NULL,
     business_key TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    sid TEXT NOT NULL DEFAULT '',
+    shop_id TEXT NOT NULL DEFAULT '',
     payload TEXT NOT NULL DEFAULT '{}',
-    state TEXT NOT NULL DEFAULT 'PENDING',
-    step TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'QUEUED',
+    queue_seq INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
-    next_at REAL,
-    execution_request_id INTEGER,
-    execution_id INTEGER,
+    last_result TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL DEFAULT '',
-    evidence TEXT NOT NULL DEFAULT '',
-    claimed_at REAL,
+    requeue_count INTEGER NOT NULL DEFAULT 0,
+    next_at REAL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE(employee_key, business_key)
 );
-CREATE INDEX IF NOT EXISTS work_item_due ON work_item(state, next_at, id);
-CREATE INDEX IF NOT EXISTS work_item_request ON work_item(execution_request_id);
+CREATE INDEX IF NOT EXISTS detail_task_queue ON detail_task(status, next_at, queue_seq);
+CREATE INDEX IF NOT EXISTS detail_task_employee ON detail_task(employee_key, status);
+
+-- 批次：一次运行一行；中断只打标记，不是结果。
+CREATE TABLE IF NOT EXISTS detail_run (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    detail_task_id INTEGER NOT NULL REFERENCES detail_task(id),
+    status TEXT NOT NULL DEFAULT 'RUNNING',
+    started_at REAL NOT NULL,
+    finished_at REAL,
+    interrupted_at REAL,
+    result TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    checkpoint TEXT NOT NULL DEFAULT '{}',
+    execution_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS detail_run_task ON detail_run(detail_task_id, id);

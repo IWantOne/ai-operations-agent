@@ -1,7 +1,15 @@
-"""业务条目队列：只做条目状态、领取、执行请求关联和结算。
+"""明细队列：detail_task / detail_run 的唯一状态写入口与处理阶段泵。
 
-不在这里开窗、不判断执行容量、不跑员工步骤。
+员工和 queueing 只通过这里登记、领取、结算、回队尾和中断；不在这里跑员工步骤。
 """
-from .repository import attach, claim, counts, discard, enqueue, find, get, set_execution, settle, settle_category
+from .errors import RetryLater
+from .pump import tick
+from .repository import (STATUSES, RESULTS, abort, attach, batch, batches, checkpoint,
+                         checkpoint_of, counts, discard, due, find, finish, get, interrupt,
+                         notify, process, queued, recover, requeue, requeue_detail, retry,
+                         running, start)
 
-__all__ = ["attach", "claim", "counts", "discard", "enqueue", "find", "get", "set_execution", "settle", "settle_category"]
+__all__ = ["STATUSES", "RESULTS", "RetryLater", "abort", "attach", "batch", "batches",
+           "checkpoint", "checkpoint_of", "counts", "discard", "due", "find", "finish", "get",
+           "interrupt", "notify", "process", "queued", "recover", "requeue", "requeue_detail",
+           "retry", "running", "start", "tick"]

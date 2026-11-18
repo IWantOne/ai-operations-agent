@@ -1,5 +1,10 @@
 # 框架开发约定
 
+> **开工必读（优先级最高）**：[docs/ai-rules.md](docs/ai-rules.md)（AI 协作规则）。
+> 业务模型唯一依据：[docs/employee-stage-task-model.md](docs/employee-stage-task-model.md)。
+> 目标结构：[docs/map-ideal.html](docs/map-ideal.html)；现状对照：[docs/map-current-2026-11-18.html](docs/map-current-2026-11-18.html)。
+> 与本文件其他内容冲突时，以上述文件为准。
+
 ## 禁止兜底，禁止补丁
 
 **禁止兜底，禁止补丁。** 结构不对就删掉重写，不写兼容分支、别名、临时 helper、旁路检查或“老记录还能显示”的兜底。新增代码必须落在文档定义的模块边界内；员工代码不承担队列、窗口、重试和调度。
@@ -35,6 +40,7 @@
 - 申请窗口只允许通过执行上下文 `ctx.window_for(sid)`。登记、排队、开窗、催还、回收全部在 `resources`/`queueing`，任何员工或脚本不得自行调用 `ziniao-cli store open`、`startBrowser`、WebDriver/CDP 或浏览器进程创建窗口。
 - 一次执行只申请一次窗口，后续步骤复用同一个 `shop_id`；同一次执行重复申请或另开窗口按框架缺陷处理。
 - 外部脚本只能操作执行已经借到的窗口：只接受 `shop_id`，不得接收 `sid`，不得开窗、关窗或触碰工作台未登记的窗口。
+- 工作台未登记的残留窗口只由 `framework/window.py` 在借用该店铺时关闭并记 `FOREIGN_CLOSED` 日志（2026-11-18 用户确认）；其他任何代码不得关闭它们。
 - 违反这条边界的代码直接改回统一入口，不写业务特例、兼容分支或“临时自己开一次”的兜底。
 
 ## 店铺与账号：同店铺各站点只走一个账号（用户确认：2026-11-17）

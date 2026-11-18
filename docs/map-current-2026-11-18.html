@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8">
+<style>
+body{background:var(--color-bg);font-family:var(--font-sans);color:var(--color-text);margin:0;padding:24px}
+h1{font-size:22px;margin:0 0 4px}.sub{color:var(--color-text-secondary);font-size:13px;margin-bottom:18px}
+h2{font-size:15px;margin:26px 0 10px}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--color-text-secondary);margin-bottom:12px;flex-wrap:wrap}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:5px;vertical-align:-2px}
+.k{background:var(--color-success-bg);border:1px solid var(--color-success-border)}
+.o{background:var(--color-warning-bg);border:1px solid var(--color-warning-border)}
+.r{background:var(--color-error-bg);border:1px solid var(--color-error-border)}
+.b{background:var(--color-info-bg);border:1px solid var(--color-info-border)}
+.layer{display:grid;grid-template-columns:130px 1fr;gap:10px;margin-bottom:8px}
+.lh{font-size:12px;font-weight:600;color:var(--color-text-secondary);padding-top:10px}
+.mods{display:flex;flex-wrap:wrap;gap:8px}
+.m{border-radius:var(--radius-md);padding:9px 11px;font-size:12px;min-width:150px;max-width:260px;line-height:1.45}
+.m b{font-size:13px;display:block}.m .n{font-family:var(--font-mono);font-size:11px;color:var(--color-text-muted)}
+.m.k{color:var(--color-text)}.m.o{color:var(--color-text)}.m.r{color:var(--color-text)}.m.b{color:var(--color-text)}
+.bar{display:flex;height:28px;border-radius:var(--radius-sm);overflow:hidden;font-size:11px;color:var(--color-text);margin:6px 0 4px}
+.bar div{display:flex;align-items:center;justify-content:center;white-space:nowrap}
+.flow{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-size:12px;background:var(--color-bg-secondary);border:1px solid var(--color-border-light);border-radius:var(--radius-md);padding:12px}
+.f{padding:5px 8px;border-radius:var(--radius-sm)}.a{color:var(--color-text-muted)}
+table{width:100%;border-collapse:collapse;font-size:12.5px;background:var(--color-bg-secondary);border-radius:var(--radius-md);overflow:hidden}
+th{text-align:left;color:var(--color-text-muted);font-weight:500;padding:8px 10px;border-bottom:1px solid var(--color-border)}
+td{padding:8px 10px;border-bottom:1px solid var(--color-border-light);vertical-align:top}
+code{font-family:var(--font-mono);font-size:11.5px;background:var(--color-code-bg);padding:1px 4px;border-radius:4px}
+.note{font-size:12px;color:var(--color-text-muted);margin-top:14px;line-height:1.6}
+</style></head><body>
+<h1>现状地图：框架被改成了什么样</h1>
+<div class="sub">D:\project\ai-operations-agent\backend\agent_platform · 2026-11-18 16:35 扫描（停掉 DeepSeek 之后）</div>
+
+<div class="legend"><span><i class="k"></i>符合你的模型，保留</span><span><i class="o"></i>老项目带来的框架层，超出需求</span><span><i class="r"></i>残留或坏代码，可删</span><span><i class="b"></i>外部对接，中性</span></div>
+
+<h2>① 代码量分布（约 1.5 万行）</h2>
+<div class="bar">
+<div class="k" style="flex:8">员工业务 ≈ 8000</div>
+<div class="b" style="flex:2.4">接口/工具 ≈ 2400</div>
+<div class="k" style="flex:0.9">队列+窗口+定时 ≈ 880</div>
+<div class="o" style="flex:2.8">执行引擎 ≈ 2800</div>
+<div class="b" style="flex:0.8">库/API ≈ 830</div>
+</div>
+<div class="note" style="margin-top:0">"执行引擎"包括 queueing、executions、runtime、settings、logs、tasks。按你的模型，真正需要的框架只有中间那一小段绿色（约 880 行）。</div>
+
+<h2>② 模块分层</h2>
+<div class="layer"><div class="lh">入口 / 页面</div><div class="mods">
+<div class="m b"><b>api</b><span class="n">≈340 行</span><br>/api/state、/api/work、/api/details</div>
+<div class="m b"><b>application / __main__</b><span class="n">≈125 行</span><br>组装各模块、启动服务</div>
+</div></div>
+
+<div class="layer"><div class="lh">执行引擎<br>（老项目带来）</div><div class="mods">
+<div class="m o"><b>queueing</b><span class="n">≈1115 行 · 11 个文件</span><br>9 种请求、6 条通道、重试预算、控制命令、需核验、停机排空。<b>每一步操作都会变成一条排队请求</b></div>
+<div class="m o"><b>executions</b><span class="n">≈300 行</span><br>ctx 受限上下文，计时冻结与恢复；<code>status.py</code> 里混着 4 个员工的业务状态</div>
+<div class="m o"><b>runtime</b><span class="n">≈460 行</span><br>脚本进程管理、Windows Job、流式输出入库</div>
+<div class="m o"><b>settings</b><span class="n">≈610 行 · 11 个文件</span><br>队列、重试、时间、停止策略等十几项配置</div>
+<div class="m o"><b>tasks · skills · logs</b><span class="n">≈300 行</span><br>任务定义、技能加载、事件登记</div>
+</div></div>
+
+<div class="layer"><div class="lh">你的模型<br>（核心）</div><div class="mods">
+<div class="m k"><b>workqueue</b><span class="n">≈420 行</span><br>detail_task / detail_run，五种状态，pump 领取（最多 5 条、同店铺串行），重启恢复。<b>基本就是你那份文档</b></div>
+<div class="m k"><b>resources</b><span class="n">≈310 行</span><br>窗口租约状态机，sid 到账号的映射。写得好，但有一个无超时的循环</div>
+<div class="m k"><b>scheduler</b><span class="n">≈145 行</span><br>只按 cron 提交拉取任务</div>
+</div></div>
+
+<div class="layer"><div class="lh">员工</div><div class="mods">
+<div class="m k"><b>feedback 差评</b><span class="n">≈1215 行</span><br>pull · item</div>
+<div class="m k"><b>claims 索赔</b><span class="n">≈1220 行</span><br>pull · item · check · submit · report</div>
+<div class="m k"><b>fba 成本</b><span class="n">≈2070 行</span><br>pull · item · submit · readback</div>
+<div class="m k"><b>erp_video + video 摄影</b><span class="n">≈2850 行</span><br>pull · pick · item · report · video.generate；7 个步骤 + 6 个脚本</div>
+</div></div>
+
+<div class="layer"><div class="lh">外部对接</div><div class="mods">
+<div class="m b"><b>connectors</b><span class="n">≈1520 行</span><br>紫鸟 WebDriver/CDP、领星、智易飞、Amazon</div>
+<div class="m b"><b>tools</b><span class="n">≈870 行</span><br>browser.*（9 个）、sellercentral、codex、api/mcp</div>
+<div class="m b"><b>database</b><span class="n">≈485 行</span><br>SQLite / PG，34 张表</div>
+</div></div>
+
+<h2>③ 一条明细现在实际怎么走</h2>
+<div class="flow">
+<span class="f k">scheduler 定时</span><span class="a">→</span>
+<span class="f o">task.run 请求</span><span class="a">→</span>
+<span class="f o">dispatcher 按 tasks 通道放行</span><span class="a">→</span>
+<span class="f k">员工.pull</span><span class="a">→</span>
+<span class="f k">workqueue.notify 入队</span><span class="a">→</span>
+<span class="f k">pump 领取</span><span class="a">→</span>
+<span class="f o">detail.run 请求</span><span class="a">→</span>
+<span class="f o">dispatcher 按 details 通道放行</span><span class="a">→</span>
+<span class="f k">员工.item</span><span class="a">→</span>
+<span class="f o">ziniao.acquire 请求</span><span class="a">→</span>
+<span class="f k">resources 开窗</span><span class="a">→</span>
+<span class="f o">tool.call 请求 × N</span><span class="a">→</span>
+<span class="f o">ziniao.release 请求</span><span class="a">→</span>
+<span class="f k">结算 detail_run</span>
+</div>
+<div class="note">绿色是你的模型本来就需要的环节，橙色是执行引擎额外加的排队环节。<b>每多一个橙色环节，就多一处可能停下来的地方</b>（通道满了、父执行结束、重启时标成需核验……）。</div>
+
+<h2>④ 残留与坏代码（可以直接删或修）</h2>
+<table>
+<tr><th>位置</th><th>问题</th></tr>
+<tr><td><code>claims/feedback/fba/erp_video</code> 下的 <code>process.py · actions.py · detail.py</code></td><td>都是 <b>0 行空文件</b>，是旧 process 任务删完剩下的壳</td></tr>
+<tr><td><code>tasks/details.py</code>、<code>workqueue/dispatch.py</code>、<code>employees/history.py</code></td><td>0 行空文件</td></tr>
+<tr><td><code>work_item</code> 表</td><td>旧版条目表，代码已经不用了（只剩建表语句），表里还有数据。和新表 <code>detail_task</code> 并存</td></tr>
+<tr><td><code>queueing</code> 里的 <code>task.run</code> 通道</td><td>按你的模型，只有拉取任务会走这里；控制命令、重试预算这一整套对拉取来说太重了</td></tr>
+<tr><td><code>executions/status.py</code></td><td>框架文件里写着 4 个员工的业务状态映射</td></tr>
+<tr><td><code>video/pipeline.py</code></td><td>有乱码，有一行 if 判断被吞进了注释</td></tr>
+<tr><td><code>resources/pool.py:144</code></td><td>遇到不是工作台开的窗口时进入无超时 sleep 循环</td></tr>
+<tr><td><code>context.py:124</code> 等 14 处</td><td><code>except: pass</code> 吞掉异常</td></tr>
+<tr><td>execution_info</td><td>41 条执行一直是"运行中"，但对应请求早就结束了</td></tr>
+</table>
+
+<div class="note">
+<b>好消息：</b>现在代码里已经没有注册 <code>*.process</code> 了。运行库里 78 次 "process() missing ctx" 都是旧代码留下的，说明 DeepSeek 已经按你的新模型改了一部分。<br>
+<b>结论：</b>你的模型（绿色）已经基本落地。乱的主要是橙色的执行引擎：它是从老项目整套搬过来的，现在夹在你的模型和员工代码中间，每一步都要过它一遍。
+</div>
+</body></html>

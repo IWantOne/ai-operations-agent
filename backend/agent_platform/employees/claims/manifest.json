@@ -14,16 +14,6 @@
       "schedules": [
         {"key": "每 15 分钟", "interval_seconds": 900}
       ]
-    },
-    {
-      "name": "索赔处理",
-      "task_key": "claims.process",
-      "handler": "claims.process",
-      "input": {"limit": 3},
-      "timeout_seconds": 3600,
-      "schedules": [
-        {"key": "兜底：每 30 分钟检查待处理/next_at", "interval_seconds": 1800}
-      ]
     }
   ]
 }

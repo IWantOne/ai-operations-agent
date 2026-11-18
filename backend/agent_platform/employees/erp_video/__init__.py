@@ -1,17 +1,12 @@
-"""摄影员工：拉取需求 + 生成（生成链路最后一步直接回传）。"""
+"""摄影员工：拉取任务同步需求，处理阶段按单条明细生成成片。"""
 from ..video import pipeline as video_pipeline
-from .actions import dispatch
-from .detail import detail
-from .process import register as register_process
+from .item import register as register_item
 from .pull import register as register_pull
 from .report import register as register_report
 
 
 def register(manager):
     register_pull(manager)
-    register_process(manager)
     register_report(manager)
+    register_item(manager)
     video_pipeline.register(manager)
-    manager.register_action("generate_video", dispatch)
-    manager.register_detail("erp_video.pull", detail, "cases")
-    manager.register_detail("erp_video.process", detail, "cases")

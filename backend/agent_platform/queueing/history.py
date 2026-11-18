@@ -3,9 +3,9 @@ import json
 
 from ..executions import status as execution_status
 
-KINDS = {"task.run", "ziniao.acquire", "ziniao.release", "ziniao.inspect", "ziniao.accounts",
-         "ziniao.verify", "ziniao.configure", "ziniao.detect", "script.run", "tool.call",
-         "control.cancel"}
+KINDS = {"task.run", "detail.run", "ziniao.acquire", "ziniao.release", "ziniao.inspect",
+         "ziniao.accounts", "ziniao.verify", "ziniao.configure", "ziniao.detect",
+         "script.run", "tool.call", "control.cancel"}
 STATUSES = {"PENDING", "RUNNING", "SUCCEEDED", "FAILED", "NEEDS_REVIEW"}
 _STATUS_SQL = {
     "PENDING": "r.status IN ('QUEUED','RETRY_WAIT')",

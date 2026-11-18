@@ -15,15 +15,15 @@ from ..logs.errors import exception_details
 from ..logs.writer import LogWriter
 from ..executions import status as execution_status
 from ..skills import load as load_skill
-from ..tasks.details import validate as validate_detail
 from .state import object_value, task_facts
 from ..queueing.connections import register_connections, seal_input
 from ..queueing.history import work_page
 from ..resources import directory
+from ..workqueue import batches as detail_batches, get as detail_get, process as detail_process, retry as detail_retry
 
 DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
 ACTIONS = {"run", "enable", "disable", "pause", "resume", "cancel", "continue", "shutdown"}
-MANAGEMENT = {"create_employee", "edit_employee", "delete_employee", "create_task", "edit_task", "delete_task"}
+MANAGEMENT = {"create_employee", "edit_employee", "delete_employee", "edit_task"}
 
 
 def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=None, frontend_dir=DIST, connections=None):
@@ -65,8 +65,6 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
         state["tasks"] = visible_tasks(manager, state["tasks"])
         for task in state["tasks"]:
             task["board_column"], task["status_label"] = task_facts(task, state)
-            spec = manager.details.get(task["handler"])
-            task["detail"] = spec.kind if spec else None
             task["shop_id"] = task_shop(task)
         # 对外只暴露统一状态码；细状态留在 raw_status 供控制和日志使用。
         for row in state["executions"]:
@@ -139,11 +137,11 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
             manager.begin_drain()
             shutdown_event.set()
             return
+        if name == "retry_detail":
+            detail_retry(manager, int(values["id"]))
+            return
         if name in MANAGEMENT:
             return manage(manager, name, values)
-        # 台账行上的业务动作由员工登记，接口只负责转交。
-        if name in manager.actions:
-            return manager.actions[name](manager, values)
         if name not in ACTIONS or name == "shutdown":
             raise ValueError("操作不可用")
         identity = int(values["id"])
@@ -215,21 +213,20 @@ def start_panel(manager, port=8765, *, browser_label="紫鸟", shutdown_event=No
                         "error": json.loads(row["error_data"] or "null")})
                 if url.path == "/api/session":
                     return self.json(200, panel)
+                if url.path == "/api/process":
+                    keys = parse_qs(url.query).get("employee_key")
+                    if not keys:
+                        raise ValueError("需要 employee_key")
+                    return self.json(200, detail_process(manager, keys[-1]))
                 if url.path == "/api/details":
-                    task_id = parse_qs(url.query).get("task_id")
-                    if not task_id:
-                        raise ValueError("需要 task_id")
-                    task = manager.store.one("SELECT id,handler FROM task_info WHERE id=?", (int(task_id[-1]),))
-                    if task is None:
-                        raise ValueError("任务不存在")
-                    spec = manager.details.get(task["handler"])
-                    if spec is None:
-                        return self.json(200, {"detail": None})
-                    detail = spec.provider(manager, task)
-                    if not isinstance(detail, dict) or detail.get("kind") != spec.kind:
-                        raise ValueError(
-                            f"任务 {task['handler']} 的明细类型与登记不一致：{spec.kind}")
-                    return self.json(200, {"detail": validate_detail(detail, spec.kind)})
+                    ids = parse_qs(url.query).get("detail_id")
+                    if not ids:
+                        raise ValueError("需要 detail_id")
+                    detail = detail_get(manager, int(ids[-1]))
+                    if detail is None:
+                        raise ValueError("明细不存在")
+                    return self.json(200, {"detail": detail,
+                                           "batches": detail_batches(manager, detail["id"])})
                 if url.path == "/api/work":
                     query = {key: values[-1] for key, values in parse_qs(url.query).items()}
                     options = {key: query[key] for key in

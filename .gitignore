@@ -10,3 +10,7 @@ __pycache__/
 .tmp-*/
 /deploy/bin/ffmpeg/
 /deploy/bin/ffmpeg-release-essentials.zip
+.tmp-*
+/.tmp/
+/.supervisor/
+/tmp-supervision/

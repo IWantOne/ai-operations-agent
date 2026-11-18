@@ -3,9 +3,7 @@ import asyncio
 
 from . import client, repository, rules
 from ..video.reset import reset as reset_video
-from ...workqueue import discard, enqueue, find
-
-ACTIVE_ITEM = {"PENDING", "QUEUED", "RUNNING", "WAITING"}
+from ...workqueue import discard, find, notify
 
 
 def _stale(existing, item, values):
@@ -20,7 +18,7 @@ def _stale(existing, item, values):
         return True
     if item is None:
         return bool(int(existing["attempts"] or 0) or existing["reason"] or existing["evidence"])
-    return item["state"] == "DONE"
+    return item["status"] == "SUCCEEDED"
 
 
 def register(manager):
@@ -39,8 +37,9 @@ def register(manager):
                 item = find(manager, "erp_video", values["requirement_id"])
                 if existing is None:
                     repository.insert(manager, values)
-                    enqueue(manager, "erp_video", values["requirement_id"],
-                            {"requirement_id": values["requirement_id"]})
+                    notify(manager, "erp_video", values["requirement_id"],
+                           label=f"需求 {values['requirement_id']}", sid=values["store_sid"],
+                           payload={"requirement_id": values["requirement_id"]})
                     added += 1
                     continue
                 if _stale(existing, item, values):
@@ -48,13 +47,15 @@ def register(manager):
                     discard(manager, "erp_video", values["requirement_id"])
                     repository.delete(manager, existing["id"])
                     repository.insert(manager, values)
-                    enqueue(manager, "erp_video", values["requirement_id"],
-                            {"requirement_id": values["requirement_id"]})
+                    notify(manager, "erp_video", values["requirement_id"],
+                           label=f"需求 {values['requirement_id']}", sid=values["store_sid"],
+                           payload={"requirement_id": values["requirement_id"]})
                     reset += 1
                     continue
                 repository.update(manager, existing["id"], **values)
-                enqueue(manager, "erp_video", values["requirement_id"],
-                        {"requirement_id": values["requirement_id"]})
+                notify(manager, "erp_video", values["requirement_id"],
+                       label=f"需求 {values['requirement_id']}", sid=values["store_sid"],
+                       payload={"requirement_id": values["requirement_id"]})
                 kept += 1
         ctx.log("video_pulled", {"total": len(rows), "added": added, "kept": kept,
                                  "reset": reset, "skipped": skipped})

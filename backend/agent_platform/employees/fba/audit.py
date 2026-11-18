@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from . import browser, markets, page, price, repository, rules
 from .browser import evaluate
 from ...tools.effiseller import build_client
-from ...workqueue import enqueue
+from ...workqueue import notify
 
 
 def item_of(marketplace_id, merchant, row, observed_at, evidence):
@@ -158,8 +158,9 @@ def register(manager):
                             "policyVersion": rules.POLICY, "state": "READBACK_ONLY",
                             "reason": "已有提交记录，只回查"}
                         added += _upsert(manager, item, decision, observed_at)
-                        enqueue(manager, "fba", decision["businessKey"],
-                                {"business_key": decision["businessKey"], "sid": sid})
+                        notify(manager, "fba", decision["businessKey"],
+                               label=f"{market['id']} {item['fnsku']}", sid=sid,
+                               payload={"business_key": decision["businessKey"], "sid": sid})
                         blocked += 1
                         continue
                     observe(manager, item)
@@ -185,7 +186,8 @@ def register(manager):
                         item, proposals[item["fnsku"]], fresh_cost_age=fresh,
                         floors=repository.floors(manager, key))
                     added += _upsert(manager, item, decision, observed_at)
-                    enqueue(manager, "fba", key, {"business_key": key, "sid": sid})
+                    notify(manager, "fba", key, label=f"{market['id']} {item['fnsku']}",
+                           sid=sid, payload={"business_key": key, "sid": sid})
                     if decision.get("state") == "PREPARED_NOT_SUBMITTED":
                         prepared += 1
                         ctx.log("fba_candidate_prepared", {

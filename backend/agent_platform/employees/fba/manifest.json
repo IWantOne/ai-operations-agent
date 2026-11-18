@@ -12,16 +12,6 @@
       "input": {"sid": "", "max_pages": 40, "max_markets": 20},
       "timeout_seconds": 1800,
       "schedules": []
-    },
-    {
-      "name": "FBA 处理",
-      "task_key": "fba.process",
-      "handler": "fba.process",
-      "input": {"allow_submit": false, "sid": "", "limit": 1, "max_pages": 40, "language": "zh_CN"},
-      "timeout_seconds": 3600,
-      "schedules": [
-        {"key": "兜底：每 30 分钟检查待处理/next_at", "interval_seconds": 1800}
-      ]
     }
   ]
 }

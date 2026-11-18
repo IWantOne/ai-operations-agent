@@ -4,7 +4,7 @@ import time
 from collections import Counter
 
 from ...tools.effiseller import build_client
-from ...workqueue import enqueue
+from ...workqueue import notify
 from . import repository
 from .cases import inspect_row
 
@@ -57,11 +57,15 @@ def register(manager):
                                                record["marketplace_id"], record["order_id"])
                 if existing:
                     repository.touch(manager, existing["id"], record["external_id"], now)
-                    enqueue(manager, "feedback", str(existing["id"]), {"case_id": str(existing["id"])})
+                    notify(manager, "feedback", str(existing["id"]),
+                           label=f"订单 {record['order_id']}", sid=record["sid"],
+                           payload={"case_id": str(existing["id"])})
                     kept += 1
                 else:
                     case_id = repository.insert_case(manager, record, now)
-                    enqueue(manager, "feedback", str(case_id), {"case_id": str(case_id)})
+                    notify(manager, "feedback", str(case_id),
+                           label=f"订单 {record['order_id']}", sid=record["sid"],
+                           payload={"case_id": str(case_id)})
                     added += 1
         summary = [f"{reason} {count}" for reason, count in Counter(skipped).most_common(3)]
         ctx.log("feedback_synced", {"total": total, "added": added, "kept": kept,

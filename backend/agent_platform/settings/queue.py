@@ -4,7 +4,7 @@ import json
 from ..logs.writer import LogWriter
 
 DEFAULTS = {"tasks": 4, "ziniao": 4, "operations": 4, "control": 2, "commands": 2, "windows": 5,
-            "control_retries": 1}
+            "control_retries": 1, "detail_concurrency": 5}
 
 
 class QueueSettings:

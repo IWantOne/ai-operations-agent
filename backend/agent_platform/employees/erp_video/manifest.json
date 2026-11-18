@@ -20,20 +20,6 @@
           "interval_seconds": 600
         }
       ]
-    },
-    {
-      "name": "摄影处理",
-      "task_key": "erp_video.process",
-      "handler": "erp_video.process",
-      "input": {},
-      "timeout_seconds": 14400,
-      "resume_enabled": true,
-      "schedules": [
-        {
-          "key": "兜底：每 30 分钟检查待处理/next_at",
-          "interval_seconds": 1800
-        }
-      ]
     }
   ]
 }

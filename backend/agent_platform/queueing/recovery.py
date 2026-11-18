@@ -1,6 +1,7 @@
 """Process-loss reconciliation: no replay of an unconfirmed side effect."""
 import json
 from .lifecycle import finish
+from .. import workqueue
 
 
 async def recover(service):
@@ -20,6 +21,8 @@ async def recover(service):
                          "WHERE r.status IN ('QUEUED','RETRY_WAIT') AND a.status!='RUNNING'"):
         store.update("work_request", row["id"], status="CANCELLED", version=row["version"]+1,
                      error_data='{"error":"服务中断后父执行已停止；未启动的子操作已取消"}')
+    # 执行请求先收尾，再把运行动明细标中断并放回队首；不重放已发生的外部动作。
+    workqueue.recover(service)
     # Work is not replayed. 服务中断后没有执行在跑：把遗留租约交给催债人回收。
     # 历史 UNKNOWN 只在这里一次性转入回收中，之后模型里不再产生。
     service.recovered = True

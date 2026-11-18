@@ -33,6 +33,9 @@ DEFAULTS = {
     "window_open_confirm_seconds": 15,
     "login_wait_seconds": 40,
     "api_action_timeout_seconds": 60,
+    # 明细回队尾后的再次尝试等待；明细单次运行时限，超时按失败结算。
+    "detail_requeue_seconds": 5,
+    "detail_timeout_seconds": 14400,
 }
 RANGES = {
     "discovery_scan_seconds": (1, 300), "discovery_probe_seconds": (0.1, 60),
@@ -57,6 +60,8 @@ RANGES = {
     "browser_timeout_seconds": (1, 600),
     "window_open_confirm_seconds": (1, 120),
     "login_wait_seconds": (5, 120),
+    "detail_requeue_seconds": (1, 3600),
+    "detail_timeout_seconds": (60, 86400),
 }
 
 
