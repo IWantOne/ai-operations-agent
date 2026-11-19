@@ -1,0 +1,5 @@
+- 当前状态：任务 11 已完成；员工级明细超时、逐员工租约校验、窗口租约默认 9000 已落地。
+- 已改文件：backend/agent_platform/framework/runner.py、application.py、settings/timing.py、employees/erp_video/manifest.json、backend/tests/test_runner.py、docs/framework-spec.md。
+- 未完成：正式库未改（本任务不改库）；`python -m pytest tests -q` 仅既有 T18 失败，`tests/test_runner.py` 全绿。
+- 下一步：用户启动后在“配置 → 运行参数”里把窗口租约改成 9000（若库里已存 3600，erp_video 的 7200+300 会先触发启动校验报错）。
+- 待你决定：是否把正式库已存的租约值一并处理（本任务按要求未动）。

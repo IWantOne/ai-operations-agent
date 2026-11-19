@@ -23,6 +23,7 @@ class Employee:
     pull: Callable[[Ctx], Awaitable[list[Item]]]
     run: Callable[[Item, Ctx], Awaitable[Result]]
     needs_window: bool = True
+    detail_timeout: float | None = None
 
 
 def _status_of(result: Result) -> str:
@@ -40,11 +41,11 @@ class Runner:
                  debug_port: Callable[[str], Awaitable[int]] | None = None,
                  log: Callable[[str, dict], None] | None = None,
                  sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> None:
-        if detail_timeout + borrow_timeout >= lease_seconds:
-            raise ValueError(
-                f"detail_timeout + borrow_timeout 必须小于 lease_seconds："
-                f"{detail_timeout} + {borrow_timeout} >= {lease_seconds}，"
-                "员工还没跑完窗口就可能被回收")
+        for key, timeout in [("(全局默认)", detail_timeout)] + [
+                (emp.key, emp.detail_timeout or detail_timeout) for emp in employees.values()]:
+            if timeout + borrow_timeout >= lease_seconds:
+                raise ValueError(f"员工 {key} 的明细超时 {timeout} + 借窗超时 {borrow_timeout} "
+                                 f">= 租约 {lease_seconds}，窗口可能先被回收")
         self.queue = queue
         self.windows = windows
         self.employees = employees
@@ -81,6 +82,7 @@ class Runner:
 
     async def _run_one(self, claim: Claim) -> None:
         employee = self.employees[claim.employee]
+        timeout = employee.detail_timeout or self.detail_timeout
         progress = self.queue.checkpoint_of(claim.detail_id)
         if progress.get("_submitted") is True:
             self._settle(claim, NeedsReview("上次已提交，结果未确认，请人工核对"))
@@ -92,7 +94,7 @@ class Runner:
             if employee.needs_window:
                 lease = await self._borrow(claim)
             ctx = self._context(claim, lease, progress)
-            async with asyncio.timeout(self.detail_timeout) as limit:
+            async with asyncio.timeout(timeout) as limit:
                 result = await employee.run(ctx.item, ctx)
             self._settle(claim, result)
         except asyncio.CancelledError:
@@ -103,7 +105,7 @@ class Runner:
             self._requeue(claim, ctx, "TRANSIENT", exc)
         except TimeoutError as exc:
             if limit is not None and limit.expired():
-                self._fail(claim, ctx, Failed(f"明细超时 {self.detail_timeout} 秒"))
+                self._fail(claim, ctx, Failed(f"明细超时 {timeout} 秒"))
             else:
                 self._fail(claim, ctx, Failed(f"{type(exc).__name__}: {exc}"))
         except Exception as exc:

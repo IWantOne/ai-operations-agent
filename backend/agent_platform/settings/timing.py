@@ -44,7 +44,7 @@ DEFAULTS = {
 FRAMEWORK = ("concurrency", "detail_timeout_seconds", "borrow_timeout_seconds",
              "window_lease_seconds", "pull_timeout_seconds")
 FRAMEWORK_DEFAULTS = {"concurrency": 5, "detail_timeout_seconds": 2400,
-                      "borrow_timeout_seconds": 300, "window_lease_seconds": 3600,
+                      "borrow_timeout_seconds": 300, "window_lease_seconds": 9000,
                       "pull_timeout_seconds": 1800}
 
 RANGES = {

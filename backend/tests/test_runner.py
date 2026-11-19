@@ -2,6 +2,7 @@
 设计方提供：施工方不得修改断言，只能新增用例。store 夹具来自 conftest.py（已建 queue SCHEMA）。
 """
 import asyncio
+import json
 import pathlib
 import re
 from datetime import datetime
@@ -349,6 +350,55 @@ def test_R19b_step_window_not_ready_keeps_checkpoint(store):
     assert q.checkpoint_of(d) == {"stage": 1}               # 确认点保留，下一拍接着跑
 
 
+# ---------------- 员工级明细超时 ----------------
+def make_with_employee_timeout(store, run, employee_timeout, **kw):
+    q = DetailQueue(store)
+    w = FakeWindows()
+    logs = []
+    emp = Employee(key="emp", pull=_no_pull, run=run, needs_window=False,
+                   detail_timeout=employee_timeout)
+    opts = dict(concurrency=5, detail_timeout=1.0, borrow_timeout=0.2, lease_seconds=60,
+                pull_timeout=1.0, log=lambda a, c: logs.append((a, c)), sleep=_fast_sleep)
+    opts.update(kw)
+    return Runner(q, w, {"emp": emp}, **opts), q, w, logs
+
+
+def test_R20_employee_detail_timeout(store):
+    async def run(item, ctx):
+        await asyncio.sleep(5)
+
+    r, q, _, _ = make_with_employee_timeout(store, run, 0.05, detail_timeout=1.0)
+    d = add(q)
+
+    async def scenario():
+        await r.tick()
+        await asyncio.sleep(0.2)                           # 全局 1.0 秒，0.2 秒时已按员工 0.05 秒超时
+        got = row(store, d)
+        assert got["status"] == "FAILED" and "0.05" in got["reason"]
+        await r.drain()
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_R21_employee_timeout_config_checked(store):
+    async def run(item, ctx):
+        return Succeeded()
+
+    with pytest.raises(ValueError, match="emp"):
+        make_with_employee_timeout(store, run, 50, detail_timeout=1.0,
+                                   borrow_timeout=20, lease_seconds=60)
+
+
+def test_R22_global_detail_timeout_when_unset(store):
+    async def run(item, ctx):
+        await asyncio.sleep(5)
+
+    r, q, _, _ = make_with_employee_timeout(store, run, None, detail_timeout=0.05)
+    d = add(q)
+    go(r)
+    got = row(store, d)
+    assert got["status"] == "FAILED" and "0.05" in got["reason"]
+
+
 # ---------------- 拉取 ----------------
 def test_P01_pull_notifies(store):
     async def pull(ctx):
@@ -496,5 +546,26 @@ def test_application_services_expose_timing_and_integrations():
         app = Application(store, SimpleNamespace(browser=None, stores={}))
         assert isinstance(app.services.timing, TimingSettings)
         assert isinstance(app.services.integrations, IntegrationSettings)
+    finally:
+        store.close()
+
+
+def test_manifest_invalid_detail_timeout_records_load_failure(tmp_path):
+    from agent_platform.application import Application
+    from agent_platform.database import Store
+
+    employee = tmp_path / "erp_video"
+    employee.mkdir()
+    (employee / "manifest.json").write_text(json.dumps({
+        "key": "erp_video", "name": "摄影需求对接员", "cron": "*/10 * * * *",
+        "needs_window": False, "detail_timeout_seconds": "7200"}), encoding="utf-8")
+    store = Store(":memory:")
+    try:
+        app = Application(store, SimpleNamespace(browser=None, stores={}),
+                          employee_root=tmp_path)
+        assert "erp_video" not in app.employees
+        failed = store.one("SELECT action, content FROM system_log "
+                           "WHERE action='EMPLOYEE_LOAD_FAILED'")
+        assert failed is not None and "detail_timeout_seconds" in failed["content"]
     finally:
         store.close()

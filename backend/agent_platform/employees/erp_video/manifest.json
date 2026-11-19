@@ -2,5 +2,6 @@
   "key": "erp_video",
   "name": "摄影需求对接员",
   "cron": "*/10 * * * *",
-  "needs_window": false
+  "needs_window": false,
+  "detail_timeout_seconds": 7200
 }

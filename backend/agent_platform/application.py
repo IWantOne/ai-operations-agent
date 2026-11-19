@@ -160,6 +160,10 @@ class Application:
                     raise ValueError(f"manifest key={entry['key']!r} 与目录名 {key!r} 不一致")
                 if type(entry["needs_window"]) is not bool:
                     raise ValueError("needs_window 必须是显式布尔值")
+                detail_timeout = entry.get("detail_timeout_seconds")
+                if detail_timeout is not None and (type(detail_timeout) is not int
+                                                   or detail_timeout <= 0):
+                    raise ValueError("detail_timeout_seconds 必须是正整数")
                 parse(entry["cron"])
                 pull = import_module(f"{__package__}.employees.{key}.pull").pull
                 run = import_module(f"{__package__}.employees.{key}.run").run
@@ -170,7 +174,8 @@ class Application:
                      "at": self.clock()}, level="ERROR")
                 continue
             employees[key] = Employee(key=key, pull=pull, run=run,
-                                      needs_window=entry["needs_window"])
+                                      needs_window=entry["needs_window"],
+                                      detail_timeout=detail_timeout)
             manifests[key] = {"name": entry["name"], "cron": entry["cron"],
                               "needs_window": entry["needs_window"]}
         return employees, manifests

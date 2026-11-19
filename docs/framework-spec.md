@@ -198,7 +198,8 @@ class Runner:
     async def _run_one(self, c):
         try:
             lease = await windows.borrow(c.run_id, c.sid) if emp.needs_window else None
-            result = await wait_for(emp.run(c.item, ctx), settings.detail_timeout)
+            result = await wait_for(emp.run(c.item, ctx),
+                                    emp.detail_timeout or settings.detail_timeout)
             queue.finish(c.run_id, result)
         except WindowNotReady as e:  queue.requeue(c.run_id, kind="WINDOW", reason=str(e))
         except Transient as e:       queue.requeue(c.run_id, kind="TRANSIENT", reason=str(e))
@@ -210,6 +211,7 @@ class Runner:
 ```
 
 超时：`wait_for` 超时 → 未 `mark_submitted` 记 Failed("超时")，已提交记 NeedsReview。
+员工可在 manifest 用可选字段 `detail_timeout_seconds`（正整数）覆盖全局明细超时；实际超时取 `employee.detail_timeout or detail_timeout`，超时原因里的秒数写实际使用的值。启动时逐个员工校验 `实际明细超时 + borrow_timeout < lease_seconds`，全局默认值同样校验；不满足抛 ValueError，报错写明员工 key 和各自数值。
 
 ---
 
@@ -224,13 +226,15 @@ class Runner:
 > **runner.py**
 > ```python
 > @dataclass(frozen=True)
-> class Employee: key: str; pull: Callable; run: Callable; needs_window: bool = True
+> class Employee: key: str; pull: Callable; run: Callable; needs_window: bool = True;
+>                 detail_timeout: float | None = None   # 来自 manifest 可选字段 detail_timeout_seconds
 >
 > class Runner:
 >     def __init__(self, queue, windows, employees: dict[str, Employee], *, concurrency: int,
 >                  detail_timeout: float, borrow_timeout: float, lease_seconds: float,
 >                  pull_timeout: float, tool=None, log=None, sleep=asyncio.sleep)
->         # detail_timeout + borrow_timeout >= lease_seconds → ValueError（防止员工还在跑，窗口先被回收）
+>         # 逐个员工：(detail_timeout or 全局 detail_timeout) + borrow_timeout >= lease_seconds
+>         # → ValueError，报错含员工 key 和各自数值；全局默认值本身也照此校验
 >     async def tick(self) -> list[asyncio.Task]   # claim 一拍并 spawn，返回本拍新建的任务
 >     async def drain(self) -> None                # 等所有在跑任务结束（测试与停机用）
 >     async def pull(self, key: str) -> Result     # 拉取；不重试；同一员工不重叠
@@ -239,7 +243,7 @@ class Runner:
 > 1. `progress = queue.checkpoint_of(detail_id)`；含 `_submitted` → 直接 `finish(NeedsReview("上次已提交，结果未确认，请人工核对"))`，不调用 run、不借窗。
 > 2. `needs_window` 时 `wait_for(windows.borrow(run_id, sid), borrow_timeout)`；超时按 `WindowNotReady("借窗超时 N 秒")` 处理。
 > 3. 构造 `Ctx(item=Item, shop_id=lease.shop_id|None, tool, log_writer, checkpoint=lambda v: queue.checkpoint(run_id, v), progress=progress, sleep)`。
-> 4. `wait_for(emp.run(item, ctx), detail_timeout)`。
+> 4. `wait_for(emp.run(item, ctx), emp.detail_timeout or detail_timeout)`。
 > 5. 结算：
 >
 > | 情况 | 未提交 | 已提交（ctx.submitted） |
@@ -248,7 +252,7 @@ class Runner:
 > | 返回其他值 | `Failed("run 返回值不是三种结果：类型")` | 同左 |
 > | `WindowNotReady` | `requeue(WINDOW)` | `NeedsReview` |
 > | `Transient` | `requeue(TRANSIENT)` | `NeedsReview` |
-> | 超时 | `Failed("明细超时 N 秒")` | `NeedsReview` |
+> | 超时 | `Failed("明细超时 N 秒")`（N 为实际使用的员工级或全局超时） | `NeedsReview` |
 > | 其他异常 | `Failed("类型: 消息")` | `NeedsReview` |
 > | `CancelledError`（停机） | 不结算，留 RUNNING 给 recover，原样抛出 | 同左 |
 >
@@ -276,7 +280,8 @@ class Runner:
 
 ```
 employees/<key>/
-  manifest.json   {"key": "...", "name": "...", "cron": "*/30 * * * *", "needs_window": true}
+  manifest.json   {"key": "...", "name": "...", "cron": "*/30 * * * *", "needs_window": true,
+                   "detail_timeout_seconds": 7200}  # 可选，正整数；缺省用全局 detail_timeout_seconds
   pull.py         async def pull(ctx) -> list[Item]           # Item(business_key, sid, payload)
   run.py          async def run(item, ctx) -> Result
   steps/          可选
