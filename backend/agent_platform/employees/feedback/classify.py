@@ -27,11 +27,13 @@ PROMPT = """你是亚马逊差评移除助手。根据每条评价的内容，�
 def _parse(text):
     start, end = text.find("["), text.rfind("]")
     if start < 0 or end <= start:
-        return {}
+        raise RuntimeError(
+            f"codex 分类结果不是合法 JSON：没有找到 JSON 数组；原文前 200 字：{text[:200]}")
     try:
         rows = json.loads(text[start:end + 1])
-    except Exception:
-        return {}
+    except ValueError as exc:
+        raise RuntimeError(
+            f"codex 分类结果不是合法 JSON：{exc}；原文前 200 字：{text[:200]}") from exc
     result = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -48,11 +50,8 @@ def _parse(text):
 
 
 async def classify(ctx, cases):
-    """返回 {case_id: {"reason": 键, "confidence": 0-1}}；失败返回空。"""
+    """返回 {case_id: {"reason": 键, "confidence": 0-1}}；codex 失败由框架结算。"""
     lines = "\n".join(f"{case['id']} | {case['rating']}星 | {(case.get('comment') or '')[:400]}"
                       for case in cases)
-    try:
-        result = await ctx.tool("codex", prompt=PROMPT.format(lines=lines))
-    except Exception:
-        return {}
-    return _parse(str(result.get("stdout") or ""))
+    result = await ctx.tool("codex", readonly=True, prompt=PROMPT.format(lines=lines))
+    return _parse(str((result or {}).get("stdout") or ""))

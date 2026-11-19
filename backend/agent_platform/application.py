@@ -61,7 +61,9 @@ class Application:
         self.pool = self.windows                     # tools/ 与连接配置按 pool.browser 取连接
         self.employees, self.manifests = self._load_employees(Path(employee_root))
         self.runtime = ScriptRuntime(store)
-        self.services = SimpleNamespace(store=store, connections=connections)
+        self.services = SimpleNamespace(store=store, connections=connections,
+                                        timing=self.settings,
+                                        integrations=self.integration_settings)
         self.runner = Runner(
             self.queue, self.windows, self.employees, concurrency=policy["concurrency"],
             detail_timeout=policy["detail_timeout_seconds"],

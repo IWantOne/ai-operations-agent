@@ -1,19 +1,6 @@
 {
-  "employee": {
-    "key": "claims",
-    "name": "索赔数字员工",
-    "description": "拉取智易飞收货短缺来源，处理时核验、开案并回填 ERP"
-  },
-  "tasks": [
-    {
-      "name": "索赔收件箱同步",
-      "task_key": "claims.pull",
-      "handler": "claims.pull",
-      "input": {"max_pages": 50},
-      "timeout_seconds": 300,
-      "schedules": [
-        {"key": "每 15 分钟", "interval_seconds": 900}
-      ]
-    }
-  ]
+  "key": "claims",
+  "name": "索赔数字员工",
+  "cron": "*/15 * * * *",
+  "needs_window": true
 }

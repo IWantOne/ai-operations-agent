@@ -151,7 +151,8 @@ class Ctx:
         # 通过 runtime 执行受管脚本；没注入 script 回调时抛 RuntimeError
     @property
     def services(self) -> SimpleNamespace
-        # 只读：store = 业务库，connections = 外部连接配置；员工用它读写自己的业务表
+        # 只读：store = 业务库，connections = 外部连接配置；另含 timing（TimingSettings）与
+        # integrations（IntegrationSettings）；员工用它读写自己的业务表
     @asynccontextmanager
     async def window(self) -> AsyncIterator[str]
         # 按步骤借窗：块内 shop_id / browser / debug_port 可用，块结束立即归还

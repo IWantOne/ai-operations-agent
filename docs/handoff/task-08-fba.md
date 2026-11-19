@@ -37,3 +37,9 @@ pull 每个店铺 1 个 Item；`allow_submit=false` 判 NeedsReview 且没有调
 
 ---
 ## 交接记录（施工方填写）
+- 当前状态：fba 已迁 pull+run（方案 A），pull 按紫鸟账号每天一条，run 一次借窗完成核查→查价→plan→写候选→逐批提交→回读；allow_submit=false 只生成 Excel 并判 NeedsReview。
+- 改了哪些文件：`employees/fba/{manifest.json,__init__.py,pull.py,run.py,audit.py,browser.py,price.py,readback.py,repository.py,submit.py}`；删除 `employees/fba/item.py`；`tests/employees/test_fba.py`；`verification/fba_rules_check.py`；`backend/tools/list_old_details.py`。
+- 测试输出摘要：`pytest tests/employees/test_fba.py -q` 6 passed；全量 `pytest tests -q` 104 passed，失败仅 T16（erp_video）、T17（erp_video/video）、T18（框架存量），无 fba；rg 0 命中；window_boundary_check 通过；fba_rules_check 通过。
+- 没做完的：`verification/stage_model_check.py` 仍按旧 handler 清单，未改（按用户要求记录）；旧明细 fba 为 0 条。
+- 需要我决定的：无。切换 allow_submit=true 前需人工确认提交闸门；SP-API 回退路径原先读 `marketplace_id` 的键名错误已改为 `marketplaceId`。
+

@@ -1,24 +1,39 @@
 <script setup>
-import { inject, reactive, ref } from "vue";
+import { computed, inject, onMounted, reactive, ref, watch } from "vue";
 import { request } from "../api/platform";
-import ZiniaoConnection from "./ZiniaoConnection.vue";
 
-const { state, refresh } = inject("workbench");
-
-const codex = state.value.settings?.tools;
-const command = ref(codex?.codex_command ?? "");
-const args = ref(codex?.codex_args ?? "");
+const { state } = inject("workbench");
+const settings = ref(null), settingsError = ref("");
+const codex = computed(() => settings.value?.tools || null);
+const command = ref(""), args = ref("");
 const busy = ref(false), message = ref(""), failed = ref(false);
 
 // 所有外部应用走同一个列表：飞书、领星、智易飞。认证方式随接入方固定，页面只填凭据。
-const integrations = state.value.settings?.integrations || {};
+const integrations = computed(() => settings.value?.integrations || {});
 const forms = reactive({});
 const open = reactive({ codex: false });
-for (const [key, value] of Object.entries(integrations)) {
-  forms[key] = { ...value, app_secret: "", mcp_key: "", busy: false, message: "", failed: false };
-  open[key] = false;
-}
 const authLabels = { token: "先换 token 再带 Bearer", headers: "App ID／Secret 放请求头", none: "不带认证", lingxing: "App ID／Secret 签名（领星 OpenAPI）" };
+watch(codex, (value) => {
+  command.value = value?.codex_command ?? "";
+  args.value = value?.codex_args ?? "";
+}, { immediate: true });
+function fillForms() {
+  for (const [key, value] of Object.entries(integrations.value)) {
+    if (!forms[key]) forms[key] = { ...value, app_secret: "", mcp_key: "", busy: false, message: "", failed: false };
+    else Object.assign(forms[key], value, { app_secret: "", mcp_key: "" });
+    if (!(key in open)) open[key] = false;
+  }
+}
+async function loadSettings() {
+  settingsError.value = "";
+  try {
+    settings.value = await request("settings");
+    fillForms();
+  } catch (e) {
+    settingsError.value = e.message;
+  }
+}
+onMounted(loadSettings);
 
 async function post(payload) {
   return request("action", {
@@ -35,7 +50,7 @@ async function saveCodex() {
   try {
     await post({ action: "save_tool_settings", codex_command: command.value, codex_args: args.value });
     message.value = "配置已保存，下次工具调用立即生效。";
-    await refresh();
+    await loadSettings();
   } catch (e) {
     failed.value = true;
     message.value = e.message;
@@ -59,7 +74,7 @@ async function saveIntegration(key) {
     form.app_secret = "";
     form.mcp_key = "";
     form.message = "配置已保存，下次调用立即生效。";
-    await refresh();
+    await loadSettings();
   } catch (e) {
     form.failed = true;
     form.message = e.message;
@@ -100,7 +115,8 @@ async function testIntegration(key) {
 
 <template>
   <div class="tool-grid">
-  <ZiniaoConnection />
+  <p v-if="settingsError" class="ap-issue" role="alert" style="grid-column:1/-1">{{ settingsError }}
+    <button class="ap-link" @click="loadSettings">重试</button></p>
   <section class="ap-panel tool-panel">
     <div class="ap-panelhead" role="button" tabindex="0" :aria-expanded="open.codex"
          @click="open.codex = !open.codex" @keydown.enter.prevent="open.codex = !open.codex">
@@ -109,7 +125,8 @@ async function testIntegration(key) {
       <span class="ap-badge">{{ codex?.codex_command ? '自定义路径' : '使用 PATH 中的 codex' }}</span>
       <span class="chev">{{ open.codex ? '▾' : '▸' }}</span>
     </div>
-    <p v-if="!codex" role="alert">当前服务尚不支持工具配置，请重启后端服务后刷新页面。</p>
+    <p v-if="settingsError" role="alert">{{ settingsError }} <button class="ap-link" @click="loadSettings">重试</button></p>
+    <p v-else-if="!codex" class="ap-muted">正在读取工具配置…</p>
     <form v-show="open.codex" @submit.prevent="saveCodex" @input="message = ''">
       <fieldset :disabled="busy || !codex">
         <label>可执行文件路径

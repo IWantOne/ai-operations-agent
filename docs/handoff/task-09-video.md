@@ -48,3 +48,29 @@ pull 返回 Item；从 `progress={"stage":"CLIPS"}` 续跑时只执行 s5–s7�
 
 ---
 ## 交接记录（施工方填写）
+
+1. **当前状态**：任务 09 完成。`erp_video` 已是单一 pull+run 员工，`video/` 合并在 `erp_video/video/`；manifest `needs_window=false`；s1 单独借窗，s4+s5 共用一个 `ctx.window()`，s2/s3/s6/s7 不借。未重启服务、未开紫鸟窗口、未跑真实业务、未调用 codex。
+2. **改了哪些文件**：新增 `erp_video/run.py`、`backend/tests/employees/test_erp_video.py`；改写 `erp_video/{manifest,pull,repository,client,__init__}.py`；移动 `employees/video/` → `erp_video/video/`，改写 `pipeline/preflight/reset/repository/steps/s1–s7`，并修掉 `scripts/creative_session_api.py` 一处 `except: pass`（改为 stderr 记录）；删除 `erp_video/{item,report,process,actions,detail}.py`、`video/{manifest,resume}.py`、`verification/{erp_video_check,video_pipeline_check,video_reset_check}.py`；`verification/window_boundary_check.py` 的路径改为 `employees/erp_video/video`。
+3. **测试输出**：`tests/employees/test_erp_video.py` 10 passed；全量 pytest 117 passed、仅 T18 失败（命中 `__main__.py`、`connectors/*`、`runtime/posix.py`、`tools/codex.py`，**不含 employees/erp_video**）；rg 旧关键字 0 命中；window_boundary_check 通过。
+4. **没做完的**：① `ctx.services` 没有只读工具配置，preflight 未预检 codex，首次 codex 调用失败由框架判 Failed；② 框架默认 `detail_timeout_seconds=2400` 小于 `video_generation_wait_seconds=3600`，s5 长轮询会被明细超时打断，需在「配置 → 时间与停止策略」把明细超时调到大于生成等待 + 取回余量；③ ERP 撤销后重新出现且 detail 已 SUCCEEDED 时，四字段 payload 不变，`notify` 不会开新一轮；④ `verification/stage_model_check.py` 按指令未动；⑤ T18 全量仍因非本员工文件失败。
+5. **需要我决定的**：① 是否给 `ctx.services` 增加只读工具配置（或在 tools 增加 codex 探测）以恢复 codex 预检；② 明细超时的正式值（建议 ≥ 生成等待 + 600 秒）；③ 撤销后重做是否允许在 payload 增加稳定版本字段，否则该场景不会自动重跑。
+
+### `list_old_details.py erp_video` 原始输出
+
+```json
+[
+  {"id": 41, "business_key": "48", "status": "FAILED", "payload_fields": ["requirement_id"], "checkpoint_fields": ["stage", "task"]},
+  {"id": 42, "business_key": "41", "status": "FAILED", "payload_fields": ["requirement_id"], "checkpoint_fields": ["stage", "task"]},
+  {"id": 43, "business_key": "40", "status": "NEEDS_REVIEW", "payload_fields": ["requirement_id"], "checkpoint_fields": ["stage", "task"]},
+  {"id": 44, "business_key": "39", "status": "NEEDS_REVIEW", "payload_fields": ["requirement_id"], "checkpoint_fields": ["stage", "task"]}
+]
+共 4 条
+```
+
+逐条建议（另只读核对：`erp_video_requirement` 里 39/40/41/48 四条业务行都在，状态均为 PENDING）：
+- **id 41（需求 48）**：payload 兼容，最新 checkpoint `stage=EVIDENCE`；**可直接用**，人工重跑会从 s1 开始。
+- **id 42（需求 41）**：同上，**可直接用**，从 s1 开始。
+- **id 43（需求 40）**：checkpoint `stage=SUBMITTED`，旧确认点没有 `_submitted`，无法确认 s4 是否已提交；**保留并标需人工**，先核对平台会话/ERP 成片再决定是否重跑，不建议直接重跑。
+- **id 44（需求 39）**：checkpoint `stage=CLIPS`，说明 s4 已提交；**可直接用**，人工重跑从 s5 续跑，不会重复提交。
+- **丢弃**：无。四条业务行都还在 PENDING，且没有 `_submitted` 之外需要丢弃的旧确认点。
+

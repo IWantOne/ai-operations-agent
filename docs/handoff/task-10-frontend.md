@@ -67,3 +67,8 @@
 
 ---
 ## 交接记录（施工方填写）
+- 当前状态：前端已改读新接口，8 个旧文件已删除，验收 rg 0 命中；Vite 热更新下 15 个改动模块全部编译为 200；4 张截图已生成（mock 数据）。
+- 改了哪些文件：backend/agent_platform/framework/queue.py（349 行，counts/attention/updated_at/last_result）、api/server.py（/api/settings 返回 timing/tools/integrations/windows）、backend/tests/test_framework.py（新增 T23）；frontend/src 下 App/platform/Overview/Employees/Resources/Settings/Logs/ShopDetail/AccountOverview/ZiniaoConnection/ToolSettings，新建 DetailDrawer/FrameworkSettings/dev/mockState.js，删除旧 views/components 8 个。
+- 截图与输出：docs/handoff/screenshots/{overview,employees,resources,employees-after-rerun}.png；重跑按钮实际点击验证：失败行 #101 进入待跑队列、计数清零。全量 pytest 117 passed / 1 failed，唯一失败是历史 T18 no_swallow（不在任务 10 允许文件内）；T23 + test_runner 33 passed。
+- 没做完的：全量测试仍因历史 T18 no_swallow 不是全绿；8765 后端未启动，未做真实接口联调。
+- 需要我决定的：是否让任务 10 之外的人修 T18；是否需要在 8765 启动后做真实接口联调（本轮按约定未重启）。

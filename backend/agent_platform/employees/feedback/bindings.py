@@ -2,9 +2,9 @@
 
 店铺 sid 到紫鸟账号的映射属于紫鸟模块（resources/directory.py），业务不在这里解析。
 """
-from ...tools.sellercentral import host_for
+from ...tools.sellercentral import feedback_url, host_for
 
 
 def url_for(marketplace_id):
     host = host_for(marketplace_id)
-    return f"https://{host}/feedback-manager/index.html#/" if host else None
+    return feedback_url(host) if host else None

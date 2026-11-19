@@ -1,11 +1,13 @@
 """Feedback Manager 页面动作：打开、按订单找行、打开操作菜单、截图。
 
-只通过 ctx.tool("browser.*") 操作页面，不判断业务状态，不写数据库。
+只通过 ctx.browser 操作 runner 已借好的窗口，不判断业务状态，不写数据库。
 """
+import asyncio
 import json
 
 from urllib.parse import parse_qs, urlparse
 
+from ...tools.sellercentral import feedback_url, is_feedback_page
 from .bindings import url_for
 
 ROW_SCRIPT = r"""(()=>{
@@ -119,7 +121,7 @@ def page_kind(state):
     url = str(state.get("url") or "").lower()
     if "/ap/signin" in url or "signin" in url or "/ap/register" in url:
         return "login"
-    if "feedback-manager" in url:
+    if is_feedback_page(url):
         return "feedback"
     return "other"
 
@@ -130,7 +132,7 @@ def requests_review(menu):
                for item in (menu or {}).get("items", []))
 
 
-async def open(ctx, shop, marketplace_id):
+async def open(ctx, marketplace_id):
     """打开反馈管理器；站点上下文已切好，沿用当前域名，不再跳到站点专属域名。
 
     亚马逊新版卖家后台切换站点后域名不变（如 UK 账号切到法国仍在 sellercentral.amazon.co.uk），
@@ -139,97 +141,94 @@ async def open(ctx, shop, marketplace_id):
     url = url_for(marketplace_id)
     if not url:
         raise ValueError(f"站点 {marketplace_id} 没有对应的 Seller Central 地址")
-    state = await ctx.tool("browser.read", shop=shop)
+    state = await ctx.browser("read")
     host = str((state or {}).get("host") or "")
     if host.startswith("sellercentral."):
-        url = f"https://{host}/feedback-manager/index.html#/"
         # 切站点后亚马逊把商户上下文放在 mons_sel_dir_mcid 里；跳转时丢掉它，
         # 页面会回到默认站点，移除接口随之 401。
         query = urlparse(str((state or {}).get("loginHref") or "")).query
         mcid = parse_qs(query).get("mons_sel_dir_mcid") or []
-        if mcid:
-            url = f"https://{host}/feedback-manager/index.html?mons_sel_dir_mcid={mcid[0]}#/"
-    await ctx.tool("browser.goto", shop=shop, url=url)
+        url = feedback_url(host, mcid[0] if mcid else None)
+    await ctx.browser("goto", url=url)
 
 
-async def read_row(ctx, shop, order_id):
-    return await ctx.tool("browser.evaluate", shop=shop,
-                          expression=ROW_SCRIPT.replace("__ORDER__", json.dumps(order_id)))
+async def read_row(ctx, order_id):
+    return await ctx.browser("evaluate",
+                             expression=ROW_SCRIPT.replace("__ORDER__", json.dumps(order_id)))
 
 
-async def find_order(ctx, shop, order_id, max_pages=5):
+async def find_order(ctx, order_id, max_pages=5):
     """按订单找行；当前页没有就翻页，返回 (最后一次页面状态, 翻过的页)。"""
-    state = await read_row(ctx, shop, order_id)
+    state = await read_row(ctx, order_id)
     trail = []
     for _ in range(max_pages):
         trail.append({"url": state.get("url"), "rows": state.get("rowCount"),
                       "kind": page_kind(state)})
         if state.get("rows") or page_kind(state) != "feedback":
             return state, trail
-        moved = await ctx.tool("browser.evaluate", shop=shop, expression=NEXT_PAGE)
+        moved = await ctx.browser("evaluate", expression=NEXT_PAGE)
         if not isinstance(moved, dict) or moved.get("x") is None:
             return state, trail
-        await ctx.tool("browser.click_point", shop=shop, x=moved["x"], y=moved["y"])
-        await ctx.sleep(2)
-        state = await read_row(ctx, shop, order_id)
+        await ctx.browser("click_point", x=moved["x"], y=moved["y"])
+        await asyncio.sleep(2)
+        state = await read_row(ctx, order_id)
     return state, trail
 
 
-async def open_menu(ctx, shop, order_id):
+async def open_menu(ctx, order_id):
     """展开订单行的操作菜单；展开开关只认真实鼠标点击，没展开就再点一次。"""
     for _ in range(3):
-        point = await ctx.tool("browser.evaluate", shop=shop,
-                               expression=MENU_TOGGLE_JS.replace("__ORDER__", json.dumps(order_id)))
+        point = await ctx.browser(
+            "evaluate", expression=MENU_TOGGLE_JS.replace("__ORDER__", json.dumps(order_id)))
         if not isinstance(point, dict) or point.get("x") is None:
             raise RuntimeError(f"订单 {order_id} 的操作菜单没有找到："
                                f"{(point or {}).get('error', '未知原因')}")
         if not point.get("onScreen"):
             raise RuntimeError(f"订单 {order_id} 的操作菜单不在可视区域内")
-        await ctx.tool("browser.click_point", shop=shop, x=point["x"], y=point["y"])
+        await ctx.browser("click_point", x=point["x"], y=point["y"])
         for _ in range(6):
-            await ctx.sleep(0.5)
-            menu = await ctx.tool("browser.evaluate", shop=shop,
-                                  expression=MENU_READ.replace("__ORDER__", json.dumps(order_id)))
+            await asyncio.sleep(0.5)
+            menu = await ctx.browser(
+                "evaluate", expression=MENU_READ.replace("__ORDER__", json.dumps(order_id)))
             if (menu or {}).get("expanded") == "true" or any(
                     item.get("visible") for item in (menu or {}).get("items", [])):
                 return menu
     raise RuntimeError(f"订单 {order_id} 的操作菜单点开后没有展开")
 
 
-async def menu_action_point(ctx, shop, order_id, action):
+async def menu_action_point(ctx, order_id, action):
     """操作菜单里某个 data-action 选项的点击坐标；菜单必须先展开。"""
-    point = await ctx.tool("browser.evaluate", shop=shop,
-                           expression=MENU_ACTION_JS.replace("__ORDER__", json.dumps(order_id))
-                           .replace("__ACTION__", json.dumps(action)))
+    point = await ctx.browser(
+        "evaluate", expression=MENU_ACTION_JS.replace("__ORDER__", json.dumps(order_id))
+        .replace("__ACTION__", json.dumps(action)))
     return point if isinstance(point, dict) else {}
 
 
-async def removal_entry(ctx, shop, started, attempts=10):
+async def removal_entry(ctx, started, attempts=10):
     """审核入口请求的真实 HTTP 状态；没观察到请求时返回 None。"""
     for _ in range(attempts):
-        entry = await ctx.tool("browser.evaluate", shop=shop,
-                               expression=REMOVAL_ENTRY_JS.replace("__START__", json.dumps(started)))
+        entry = await ctx.browser(
+            "evaluate", expression=REMOVAL_ENTRY_JS.replace("__START__", json.dumps(started)))
         if entry:
             return entry
-        await ctx.sleep(0.5)
+        await asyncio.sleep(0.5)
     return None
 
 
-async def click_text(ctx, shop, labels):
+async def click_text(ctx, labels):
     """按可见文字找可点控件并真实点击；返回 {clicked, text} 或 {clicked: False}。"""
-    points = await ctx.tool("browser.evaluate", shop=shop,
-                            expression=CLICKABLE_JS.replace(
-                                "__LABELS__", json.dumps([label.lower() for label in labels],
-                                                         ensure_ascii=False)))
+    points = await ctx.browser(
+        "evaluate", expression=CLICKABLE_JS.replace(
+            "__LABELS__", json.dumps([label.lower() for label in labels], ensure_ascii=False)))
     if not isinstance(points, list) or not points:
         return {"clicked": False}
     point = points[0]
-    await ctx.tool("browser.click_point", shop=shop, x=point["x"], y=point["y"])
+    await ctx.browser("click_point", x=point["x"], y=point["y"])
     return {"clicked": True, "text": point.get("text", ""), "tag": point.get("tag", "")}
 
 
-async def screenshot(ctx, shop, label):
-    return await ctx.tool("browser.screenshot", shop=shop, label=label)
+async def screenshot(ctx, label):
+    return await ctx.browser("screenshot", label=label)
 
 
 DEEP = r"""const deep=(root,sel)=>{const out=[];const walk=r=>{for(const e of r.querySelectorAll(sel))out.push(e);
@@ -260,20 +259,20 @@ return JSON.stringify({title:document.title,url:location.href,
  links:links.map(a=>({text:(a.innerText||a.getAttribute('label')||'').slice(0,120),href:a.href||a.getAttribute('href')}))});})()"""
 
 
-async def case_history(ctx, shop, order_id):
+async def case_history(ctx, order_id):
     """提交后查原生 Case 历史，确认是否产生 Case；找不到入口返回 None。"""
-    link = await ctx.tool("browser.evaluate", shop=shop, expression=CASE_LINK_JS)
+    link = await ctx.browser("evaluate", expression=CASE_LINK_JS)
     if not isinstance(link, str) or not link:
         return None
-    await ctx.tool("browser.goto", shop=shop, url=link)
-    await ctx.sleep(2)
-    searched = await ctx.tool("browser.evaluate", shop=shop,
-                              expression=CASE_SEARCH_JS.replace("DEEP", DEEP)
-                              .replace("__ORDER__", json.dumps(order_id)))
+    await ctx.browser("goto", url=link)
+    await asyncio.sleep(2)
+    searched = await ctx.browser(
+        "evaluate", expression=CASE_SEARCH_JS.replace("DEEP", DEEP)
+        .replace("__ORDER__", json.dumps(order_id)))
     if not searched:
         return None
-    await ctx.sleep(3)
-    raw = await ctx.tool("browser.evaluate", shop=shop,
-                         expression=CASE_READ_JS.replace("DEEP", DEEP)
-                         .replace("__ORDER__", json.dumps(order_id)))
+    await asyncio.sleep(3)
+    raw = await ctx.browser(
+        "evaluate", expression=CASE_READ_JS.replace("DEEP", DEEP)
+        .replace("__ORDER__", json.dumps(order_id)))
     return json.loads(raw) if isinstance(raw, str) else None

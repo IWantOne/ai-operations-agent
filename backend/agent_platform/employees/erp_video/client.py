@@ -1,13 +1,12 @@
 """ERP 摄影需求接口：分页拉取未开始需求、上传成片、回填完成状态与失败原因。
 
-契约来自旧系统 ErpVideoClient：应用凭据走 X-App-Id / X-App-Secret，不使用额外 Token；
-回填只写交付字段（完成状态、成片地址、存储路径、失败原因），不重复提交身份字段。
+凭据与超时由框架注入的只读 services 提供（integrations / timing）；
+本模块只保留 ERP 协议和回执判定，不读配置、不写日志。
 """
 import hashlib
 import json
 from urllib.parse import quote, urlparse
 
-from ...tools.effiseller import build_client
 
 PREFIX = "/api/open/erp/system/design/ai-video-requirements"
 PENDING = "未开始"
@@ -20,9 +19,11 @@ class RequirementGone(RuntimeError):
     """ERP 已删除该需求（业务码 404），本地要跟着收口，不能当接口故障重试。"""
 
 
-def build(manager):
-    """每次调用重新读取「配置 → 工具」里的智易飞凭据，保存后立即生效。"""
-    return build_client(manager)
+def build(services):
+    """按 ctx.services 构造智易飞客户端；配置保存后下一次调用立即生效。"""
+    from ...tools.effiseller import client_for
+
+    return client_for(services)
 
 
 def _data(response):
@@ -74,7 +75,7 @@ def pending(client, max_pages=100):
                 raise RuntimeError(f"ERP 分页未继续，只读到 {len(seen)}/{total} 条，本次不登记")
         elif len(seen) == before or len(items) < PAGE_SIZE:
             return rows
-    raise RuntimeError("ERP 分页超过 100 页仍未读完，本次不登记")
+    raise RuntimeError(f"ERP 分页超过 {max_pages} 页仍未读完，本次不登记")
 
 
 def detail(client, requirement_id):

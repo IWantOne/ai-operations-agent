@@ -128,7 +128,14 @@ def start_panel(app, port=8765, *, browser_label="紫鸟", shutdown_event=None,
                     return self.json(200, {**app.snapshot(), "panel": panel,
                                            "connection": connections.summary() if connections else None})
                 if url.path == "/api/settings":
-                    return self.json(200, {"framework": app.settings.read_framework()})
+                    from ..settings.windows import WindowSettings
+                    return self.json(200, {
+                        "framework": app.settings.read_framework(),
+                        "timing": app.settings.read(),
+                        "tools": app.tool_settings.read(),
+                        "integrations": app.integration_settings.all_public(),
+                        "windows": WindowSettings(app.store).read(),
+                    })
                 if url.path == "/api/details":
                     query = parse_qs(url.query)
                     ids = query.get("id")

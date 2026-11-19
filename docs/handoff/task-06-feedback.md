@@ -30,3 +30,47 @@ pull 返回 Item；run 的 4 种结果各 1 条；`apply` 提交前 `ctx.submitt
 
 ---
 ## 交接记录（施工方填写）
+
+- **当前状态**：feedback 已迁成 `pull.py` / `run.py` 并接入 framework；`tests/employees/test_feedback.py` 5 条全绿；全量 pytest 3 个失败均为其他员工/共享文件，失败信息不含 `employees/feedback`。
+- **改了哪些文件**：`feedback/{manifest.json,__init__.py,repository.py,pull.py,run.py,pages.py,fbm.py,classify.py,delivery.py,bindings.py}`；`tools/sellercentral.py`；`tests/employees/test_feedback.py`；`tools/list_old_details.py`。旧 `sync.py/item.py/apply.py` 已从磁盘删除。
+- **测试输出**：`python -m pytest tests/employees/test_feedback.py -q` → `5 passed in 2.08s`；`python -m pytest tests -q` → `2 failed, 105 passed in 3.00s`，失败为 T17（erp_video 缺 run.py）、T18（其他共享/摄影文件），均无 feedback 命中；T16、T22 通过；`rg manager|step_window|... feedback` → 0 命中。
+- **没做完的**：旧明细 18 条只读盘点完成，未改/未删任何行；等待你决定是否按“保留并人工重跑”处理。
+- **需要用户决定的**：旧明细 18 条是否按“保留并人工重跑”处理；无其他阻塞。
+
+### sellercentral 公开签名（本任务唯一修改方）
+```python
+read(ctx)
+wait_login(ctx, timeout)
+switch_market(ctx, code, timeout, trace=None)
+prepare(ctx, marketplace_id, timeout, trace=None)
+feedback_url(host, mcid=None)          # 新增：反馈页地址
+is_feedback_page(url)                  # 新增：页面判定
+host_for(marketplace_id)               # 未改
+```
+内部函数 `_click(ctx, selector)`、`_click_text(ctx, labels)`、`_wait_market_row(ctx, code, seconds)`、`_wait_row_state(ctx, code)`、`_home_url(ctx)`。页面读取一律 `readonly=True`，点击/切站/跳转一律 `readonly=False`；`ctx.sleep` 已全部改为 `asyncio.sleep`。
+
+### 旧明细盘点（只读，2026-11-19 查询正式库）
+`python backend/tools/list_old_details.py feedback`：共 **18 条**，全部 `status=NEEDS_REVIEW`，`payload` 均为 `{"case_id"}`，最近批次 `checkpoint` 均为空；业务表 `feedback_case` 对应记录均为 `MANUAL/DONE`、无 `case_id`、无 evidence，因此都不含 `_submitted`，没有已提交风险。
+
+| detail id | business_key | 建议 |
+|---|---|---|
+| 23 | 26 | 可直接用：保留，人工 rerun |
+| 24 | 25 | 可直接用：保留，人工 rerun |
+| 25 | 27 | 可直接用：保留，人工 rerun |
+| 26 | 24 | 可直接用：保留，人工 rerun |
+| 27 | 21 | 可直接用：保留，人工 rerun |
+| 28 | 23 | 可直接用：保留，人工 rerun |
+| 29 | 16 | 可直接用：保留，人工 rerun |
+| 30 | 22 | 可直接用：保留，人工 rerun（重跑可能仍 Failed：订单不在反馈列表） |
+| 31 | 15 | 可直接用：保留，人工 rerun |
+| 32 | 10 | 可直接用：保留，人工 rerun |
+| 33 | 1 | 可直接用：保留，人工 rerun |
+| 34 | 2 | 可直接用：保留，人工 rerun |
+| 35 | 4 | 可直接用：保留，人工 rerun（重跑可能仍 Failed：订单不在反馈列表） |
+| 36 | 5 | 可直接用：保留，人工 rerun |
+| 37 | 6 | 可直接用：保留，人工 rerun |
+| 38 | 7 | 可直接用：保留，人工 rerun |
+| 39 | 8 | 可直接用：保留，人工 rerun |
+| 40 | 9 | 可直接用：保留，人工 rerun（重跑可能仍 Failed：订单不在反馈列表） |
+
+无“需转换”或“丢弃”条目：payload 字段新 `run.py` 全部认得，且不是 SUCCEEDED、业务表仍有记录、下次拉取不会重新生成。

@@ -1,4 +1,5 @@
 """FBA 成本规则与台账自检：公式、只增不减、历史下限、日元精度、回读判定与工作簿校验。"""
+import asyncio
 import os
 import sys
 import tempfile
@@ -7,6 +8,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEMP_ROOT = os.path.join(ROOT, ".tmp-fba-rules")
 sys.path.insert(0, os.path.join(ROOT, "backend"))
 
 from agent_platform.database.store import Store  # noqa: E402
@@ -82,7 +84,6 @@ def test_lingxing():
 
 def test_lookup_many():
     from types import SimpleNamespace
-    import agent_platform.tools.lingxing as lingxing_tools
 
     sellers = {"code": 0, "data": [{"seller_id": "M1", "marketplace_id": 1, "sid": 839}]}
     response = {"code": 0, "total": 2, "data": [
@@ -98,30 +99,40 @@ def test_lookup_many():
         def listings(self, sid, skus):
             return response
 
+    class FakeCtx:
+        services = SimpleNamespace(
+            integrations=SimpleNamespace(read=lambda provider: {"transport": "api"}),
+            timing=SimpleNamespace(read=lambda: {"integration_timeout_seconds": 30}))
+
+        async def call(self, fn, *args, readonly, **kw):
+            return await fn(*args, **kw)
+
     items = [{"merchant": "amzn1.merchant.o.M1", "marketplace": "1", "msku": "SKU-1",
               "asin": "A1", "fnsku": "F1", "currency": "USD"},
              {"merchant": "amzn1.merchant.o.M1", "marketplace": "1", "msku": "SKU-2",
               "asin": "A2", "fnsku": "F2", "currency": "USD"}]
-    original = lingxing_tools.build_client
+    original = price._lingxing_client
     try:
-        lingxing_tools.build_client = lambda manager: FakeClient()
-        results = price.lookup_many(SimpleNamespace(), None, "M1", "US", items)
+        price._lingxing_client = lambda services: FakeClient()
+        results = asyncio.run(price.lookup_many(FakeCtx(), None, "M1", "US", items))
         check(results["F1"][0]["source"] == "LINGXING_LISTING_PRICE" and
               results["F2"][0]["price"] == "30.00", "批量补价走领星")
-        lingxing_tools.build_client = lambda manager: (_ for _ in ()).throw(
+        price._lingxing_client = lambda services: (_ for _ in ()).throw(
             ValueError("未配置"))
         original_sp = price._sp_api
+
+        async def fake_sp(*args, **kwargs):
+            return ({"price": "9.99", "currency": "USD", "observedAt": now(),
+                     "source": "SP_API_LISTING_PRICE"}, "")
+        price._sp_api = fake_sp
         try:
-            price._sp_api = lambda *args, **kwargs: (
-                {"price": "9.99", "currency": "USD", "observedAt": now(),
-                 "source": "SP_API_LISTING_PRICE"}, "")
-            results = price.lookup_many(SimpleNamespace(), None, "M1", "US", items)
+            results = asyncio.run(price.lookup_many(FakeCtx(), None, "M1", "US", items))
             check(all(row[0]["source"] == "SP_API_LISTING_PRICE" for row in results.values()),
                   "领星未配置时回退 SP-API")
         finally:
             price._sp_api = original_sp
     finally:
-        lingxing_tools.build_client = original
+        price._lingxing_client = original
 
 
 def check(condition, label):
@@ -204,7 +215,9 @@ def test_rules():
 
 
 def test_schema():
-    path = tempfile.mktemp(suffix=".sqlite3")
+    os.makedirs(TEMP_ROOT, exist_ok=True)
+    handle, path = tempfile.mkstemp(dir=TEMP_ROOT, suffix=".sqlite3")
+    os.close(handle)
     store = Store(path)
     try:
         tables = {row["name"] for row in store.all(
@@ -213,24 +226,23 @@ def test_schema():
               "候选与观察表已建")
         columns = {row["name"] for row in store.all("PRAGMA table_info(fba_cost_attempt)")}
         check({"sid", "msku"} <= columns, "尝试表带 sid 与 msku")
-        manager = SimpleNamespace(store=store)
         candidate = {"business_key": "K1", "merchant": "M1", "marketplace": "A1",
                      "fnsku": "F1", "asin": "A1", "msku": "S1", "currency": "USD",
                      "before_cost": "10.00", "baseline": "10.00", "candidate": "13.00",
                      "baseline_source": "ORIGINAL_AMAZON_ESTIMATE", "state": "PREPARED_NOT_SUBMITTED",
                      "reason": "", "policy_version": "p", "observed_at": now()}
-        check(repository.upsert_candidate(manager, candidate) is True, "候选写入")
-        check(repository.upsert_candidate(manager, candidate) is False, "候选重复只更新")
-        check(repository.prepared(manager, 10)[0]["fnsku"] == "F1", "可提交候选可查")
-        repository.add_observation(manager, {
+        check(repository.upsert_candidate(store, candidate) is True, "候选写入")
+        check(repository.upsert_candidate(store, candidate) is False, "候选重复只更新")
+        check(repository.prepared(store, 10)[0]["fnsku"] == "F1", "可提交候选可查")
+        repository.add_observation(store, {
             "business_key": "K1", "merchant": "M1", "marketplace": "A1", "fnsku": "F1",
             "currency": "USD", "kind": "AMAZON", "amount": "10.00",
             "evidence": "e", "observed_at": now()})
-        repository.add_observation(manager, {
+        repository.add_observation(store, {
             "business_key": "K1", "merchant": "M1", "marketplace": "A1", "fnsku": "F1",
             "currency": "USD", "kind": "AMAZON", "amount": "10.00",
             "evidence": "e2", "observed_at": now()})
-        check(len(repository.floors(manager, "K1")) == 1, "同键同金额只记一条下限")
+        check(len(repository.floors(store, "K1")) == 1, "同键同金额只记一条下限")
         timing = TimingSettings(store).read()
         check(timing["fba_current_cost_max_age_seconds"] == 600 and
               timing["fba_cost_source_max_age_seconds"] == 86400, "FBA 时效配置可读")
@@ -248,12 +260,12 @@ def test_schema():
               values["mcp_url"] == "https://example.invalid/mcp", "领星 MCP Key 加密存取")
     finally:
         store.close()
-        os.unlink(path)
 
 
 def test_workbook():
     from openpyxl import Workbook, load_workbook
-    folder = tempfile.mkdtemp()
+    folder = os.path.join(TEMP_ROOT, "workbook")
+    os.makedirs(folder, exist_ok=True)
     original = os.path.join(folder, "original.xlsx")
     prepared = os.path.join(folder, "prepared.xlsx")
     book = Workbook()

@@ -1,4 +1,5 @@
 """索赔材料：按来源材料地址下载原件、校验类型与大小、保存哈希，并取出可用的申诉文案。"""
+import asyncio
 import hashlib
 from pathlib import Path
 
@@ -30,11 +31,11 @@ def _copy_text(copies):
     return text, ""
 
 
-def fetch(manager, erp, claim, base_url, folder=None):
+async def fetch(ctx, erp, claim, base_url, folder=None):
     """读取材料正文并下载全部附件；返回 (申诉文案, 附件列表, 问题原因)。"""
     if not claim["materials_url"]:
         return "", [], "来源没有提供材料地址"
-    data = client.materials(erp, claim["materials_url"], base_url)
+    data = await client.materials(ctx, erp, claim["materials_url"], base_url)
     if str(data.get("sourceClaimId")) != str(claim["source_claim_id"]):
         return "", [], "材料与来源业务编号不一致"
     if str(data.get("shipmentId")) != claim["shipment_id"]:
@@ -46,6 +47,7 @@ def fetch(manager, erp, claim, base_url, folder=None):
     if problem:
         return "", [], problem
     target = Path(folder) if folder else EVIDENCE / str(claim["source_claim_id"])
+    timeout = ctx.services.timing.read()["erp_timeout_seconds"]
     saved = []
     for item in files:
         proof = rules.proof_type(item.get("type"))
@@ -59,7 +61,8 @@ def fetch(manager, erp, claim, base_url, folder=None):
             return "", [], f"材料 {name or '未命名'} 缺少文件名或下载地址"
         if not declared.isdigit():
             return "", [], f"材料 {name} 缺少来源字节数"
-        downloaded = erp.download(url, timeout=manager.timing_settings.read()["erp_timeout_seconds"])
+        downloaded = await ctx.call(asyncio.to_thread, erp.download, url,
+                                    timeout=timeout, readonly=True)
         content = downloaded["body"]
         problem = rules.attachment_problem(name, int(declared), content)
         if problem:

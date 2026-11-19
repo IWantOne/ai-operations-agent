@@ -21,31 +21,14 @@ STATUS_TONES = {"NOT_SUBMITTED": "queued", "SUBMITTED_PENDING": "running",
                 "DENIED": "failed", "CASE_CLOSED_NO_REPLY": "failed",
                 "NO_ACTION_REQUIRED": "done"}
 STATUSES = tuple(STATUS_LABELS)
-# 处理阶段：只驱动取数、自动重试和人工操作，不是业务状态，明细里单独一列。
+# 处理阶段：只服务台账取数和人工查看，不再决定排队或重跑。
 STEP_LABELS = {"INBOX": "待核验", "VERIFIED": "已核验待提交", "BLOCKED": "受阻",
                "SUBMISSION_UNKNOWN": "提交结果未知", "SUBMITTED": "已开案待回复",
                "CLOSED": "已收口"}
 STEPS = tuple(STEP_LABELS)
 
-# 这些原因靠重试不会变好：映射缺失/歧义、亚马逊判定不可索赔。
-# 文案问题不在这里：智易飞补正文后要能自动恢复，由 claim_text_retry_seconds 控制慢重试。
-PERMANENT_BLOCKS = ("没有绑定紫鸟账号", "前缀匹配到多个紫鸟店铺", "对应多个紫鸟账号",
-                    "亚马逊没有返回差异", "不符合调查资格")
-
-
-def text_blocked(reason):
-    """正文缺失/超长/占位符这类问题，等智易飞修数据后再慢重试。"""
-    text = str(reason or "")
-    return "文案" in text or "default-items" in text
-# 同一条索赔自动重试的批次上限；人工「重新排队」不受此限制。
-
-
-
-def retryable(reason):
-    text = str(reason or "")
-    if not text:
-        return False
-    return not any(token in text for token in PERMANENT_BLOCKS)
+# 亚马逊明确判定不可索赔：业务失败，重跑不会变好，也不加“可重跑”。
+PERMANENT_REASONS = ("亚马逊标记该货件不符合调查资格", "亚马逊没有返回差异")
 
 
 def site_of(country):
@@ -85,13 +68,19 @@ def proof_type(source_type):
     return PROOF_TYPES.get(str(source_type or "").upper(), "")
 
 
-
 def quantities(record):
-    """来源数量 → 整数；缺失保持 None，不补 0。"""
+    """来源数量 → 整数；缺失保持 None，不补 0。台账里已是整数，来源里是数字字符串。"""
     result = {}
     for key in ("shippedQuantity", "receivedQuantity", "shortageQuantity"):
         value = record.get(key)
-        result[key] = int(value) if isinstance(value, str) and value.lstrip("-").isdigit() else None
+        if isinstance(value, bool):
+            result[key] = None
+        elif isinstance(value, int):
+            result[key] = value
+        elif isinstance(value, str) and value.lstrip("-").isdigit():
+            result[key] = int(value)
+        else:
+            result[key] = None
     return result
 
 

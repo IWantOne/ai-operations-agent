@@ -1,7 +1,9 @@
 """FBA 补价：领星同商户同站点 Listing 常规售价优先，SP-API 回退。
 
 只看同商户、同站点、精确 MSKU 的常规售价；读不到就返回原因，不猜价、不换店。
+连接配置取自 ctx.services.integrations，所有外部读取都包在 ctx.call(readonly=True) 里。
 """
+import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote
@@ -87,16 +89,25 @@ def lingxing_candidate(item, sellers, response, site="", observed_at=None):
              "source": "LINGXING_LISTING_PRICE"}, "")
 
 
-def _lingxing(manager, merchant, item, site):
-    """领星优先：店铺目录定位唯一 sid，再按 MSKU 精确查 Listing。"""
-    from ...tools.lingxing import build_client
+def _lingxing_client(services):
+    """按只读连接配置构造领星客户端；API 与 MCP 两种传输都保留。"""
+    settings = services.integrations.read("lingxing")
+    timeout = services.timing.read()["integration_timeout_seconds"]
+    if settings.get("transport") == "mcp":
+        from ...connectors.lingxing_mcp import LingxingMcpClient
+        return LingxingMcpClient(settings.get("mcp_url", ""), settings.get("mcp_key", ""), timeout)
+    from ...connectors.lingxing import LingxingClient
+    return LingxingClient(settings["base_url"], settings["app_id"], settings["app_secret"], timeout)
 
+
+async def _lingxing(ctx, merchant, item, site):
+    """领星优先：店铺目录定位唯一 sid，再按 MSKU 精确查 Listing。"""
     try:
-        client = build_client(manager)
+        client = _lingxing_client(ctx.services)
     except ValueError as exc:
         return _fail(f"领星未配置：{exc}")
     try:
-        sellers = client.sellers()
+        sellers = await ctx.call(asyncio.to_thread, client.sellers, readonly=True)
     except Exception as exc:
         return _fail(f"领星店铺目录读取失败：{exc}")
     matches = _sellers_for(sellers, merchant, site, item.get("marketplace"))
@@ -111,16 +122,17 @@ def _lingxing(manager, merchant, item, site):
     if not msku:
         return _fail("缺少 MSKU，无法查询领星 Listing")
     try:
-        response = client.listings(sid, [msku])
+        response = await ctx.call(asyncio.to_thread, client.listings, sid, [msku], readonly=True)
     except Exception as exc:
         return _fail(f"领星 Listing 查询失败：{exc}")
     return lingxing_candidate(dict(item, merchant=merchant), sellers, response, site)
 
 
-def _sp_api(manager, erp, merchant, site, item):
+async def _sp_api(ctx, erp, merchant, site, item):
     """SP-API 回退：经智易飞透传读取同店铺、同站点 listing 的常规售价。"""
     try:
-        store = bindings.resolve(erp, merchant, site)
+        store = await ctx.call(asyncio.to_thread, bindings.resolve, erp, merchant, site,
+                               readonly=True)
     except Exception as exc:
         return _fail(f"读取智易飞店铺授权目录失败：{exc}")
     if not store:
@@ -133,9 +145,11 @@ def _sp_api(manager, erp, merchant, site, item):
         return _fail("店铺币种与候选币种不一致")
     path = f"/listings/2021-08-01/items/{quote(seller, safe='')}/{quote(msku, safe='')}"
     try:
-        response = erp.request(sid=store["sid"], api_type="sp-api", method="GET", path=path,
-                               query={"marketplaceIds": store["marketplace_id"],
-                                      "includedData": "summaries,attributes,offers"})
+        response = await ctx.call(
+            asyncio.to_thread, erp.request, sid=store["sid"], api_type="sp-api", method="GET",
+            path=path, query={"marketplaceIds": store["marketplaceId"],
+                              "includedData": "summaries,attributes,offers"},
+            readonly=True)
     except Exception as exc:
         return _fail(f"SP-API 售价查询失败：{exc}")
     body = response.get("body")
@@ -143,7 +157,7 @@ def _sp_api(manager, erp, merchant, site, item):
         return _fail("SP-API 售价响应不是对象")
     if body.get("sku") != msku:
         return _fail("SP-API 返回的 SKU 与候选不一致")
-    marketplace_id = store["marketplace_id"]
+    marketplace_id = store["marketplaceId"]
     summaries = [row for row in body.get("summaries") or []
                  if row.get("marketplaceId") == marketplace_id]
     if len(summaries) != 1:
@@ -176,31 +190,30 @@ def _sp_api(manager, erp, merchant, site, item):
              "source": "SP_API_LISTING_PRICE"}, "")
 
 
-def lookup(manager, erp, merchant, site, item):
+async def lookup(ctx, erp, merchant, site, item):
     """先领星、失败或无价再 SP-API；两者都失败时返回合并原因。"""
-    listing, lingxing_reason = _lingxing(manager, merchant, item, site)
+    listing, lingxing_reason = await _lingxing(ctx, merchant, item, site)
     if listing:
         return listing, ""
-    listing, sp_reason = _sp_api(manager, erp, merchant, site, item)
+    listing, sp_reason = await _sp_api(ctx, erp, merchant, site, item)
     if listing:
         return listing, ""
     return None, f"领星：{lingxing_reason}；SP-API：{sp_reason}"
 
 
-def lookup_many(manager, erp, merchant, site, items):
+async def lookup_many(ctx, erp, merchant, site, items):
     """按同商户同站点批量补价：领星每批最多 10 个 MSKU，其余回退 SP-API。"""
     results = {item["fnsku"]: (None, "") for item in items}
     pending = list(items)
     lingxing_reason = ""
     client = None
     try:
-        from ...tools.lingxing import build_client
-        client = build_client(manager)
+        client = _lingxing_client(ctx.services)
     except ValueError as exc:
         lingxing_reason = f"领星未配置：{exc}"
     if client is not None:
         try:
-            sellers = client.sellers()
+            sellers = await ctx.call(asyncio.to_thread, client.sellers, readonly=True)
         except Exception as exc:
             lingxing_reason = f"领星店铺目录读取失败：{exc}"
             sellers = None
@@ -216,7 +229,8 @@ def lookup_many(manager, erp, merchant, site, items):
                 for offset in range(0, len(by_msku), 10):
                     chunk = list(by_msku)[offset:offset + 10]
                     try:
-                        response = client.listings(sid, chunk)
+                        response = await ctx.call(
+                            asyncio.to_thread, client.listings, sid, chunk, readonly=True)
                     except Exception as exc:
                         lingxing_reason = f"领星 Listing 查询失败：{exc}"
                         break
@@ -229,7 +243,7 @@ def lookup_many(manager, erp, merchant, site, items):
                             results[item["fnsku"]] = (None, f"领星：{reason}")
                 pending = [item for item in pending if results[item["fnsku"]][0] is None]
     for item in pending:
-        listing, reason = _sp_api(manager, erp, merchant, site, item)
+        listing, reason = await _sp_api(ctx, erp, merchant, site, item)
         if listing:
             results[item["fnsku"]] = (listing, "")
         else:

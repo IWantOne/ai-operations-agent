@@ -1,7 +1,7 @@
 """紫鸟窗口里的 Seller Central：读页面状态、等自动登录、切到目标站点。
 
-只通过 ``ctx.tool("browser.*")`` 操作执行已经借到的窗口，不自己开窗、不接管窗口。
-员工（差评、索赔、FBA）共用这一份登录/切站逻辑，不再各写一份。
+只用 ctx.browser / ctx.tool(readonly=...) / ctx.call 操作 runner 已借好的窗口，
+不自己开窗、不接管窗口。员工（差评、索赔、FBA）共用这一份登录/切站逻辑。
 """
 import asyncio
 import json
@@ -56,6 +56,20 @@ def code_for_country(text):
 
 def host_for(marketplace_id):
     return MARKETS.get(str(marketplace_id))
+
+
+def feedback_url(host, mcid=None):
+    """差评管理器的地址；站点切换后沿用当前域名，可选带上商户上下文。"""
+    if not host:
+        return None
+    url = f"https://{host}/feedback-manager/index.html"
+    if mcid:
+        url += f"?mons_sel_dir_mcid={mcid}"
+    return url + "#/"
+
+
+def is_feedback_page(url):
+    return "/feedback-manager/" in str(url or "").lower()
 
 STATE_JS = r"""(()=>{
 const q=s=>document.querySelector(s);
@@ -165,12 +179,12 @@ def name_matches(code, text):
     return any(name and name in str(text or "") for name in market_names(code))
 
 
-async def read(ctx, shop):
-    return await ctx.tool("browser.evaluate", shop=shop, expression=STATE_JS)
+async def read(ctx):
+    return await ctx.tool("browser.evaluate", readonly=True, expression=STATE_JS)
 
 
-async def _click(ctx, shop, selector):
-    return await ctx.tool("browser.click", shop=shop, selector=selector)
+async def _click(ctx, selector):
+    return await ctx.tool("browser.click", readonly=False, selector=selector)
 
 
 CLICK_TEXT_JS = r"""(()=>{const labels=__LABELS__.map(l=>l.toLowerCase());
@@ -186,19 +200,19 @@ for(const type of ['pointerover','pointerdown','mousedown','pointerup','mouseup'
 return JSON.stringify({clicked:true,text:(hit.innerText||hit.value||'').trim().slice(0,40)});})()"""
 
 
-async def _click_text(ctx, shop, labels):
+async def _click_text(ctx, labels):
     expression = CLICK_TEXT_JS.replace("__LABELS__", json.dumps(labels, ensure_ascii=False))
-    value = await ctx.tool("browser.evaluate", shop=shop, expression=expression)
+    value = await ctx.tool("browser.evaluate", readonly=False, expression=expression)
     try:
         return json.loads(value) if isinstance(value, str) else {"clicked": False}
     except ValueError:
         return {"clicked": False}
 
 
-async def wait_login(ctx, shop, timeout):
+async def wait_login(ctx, timeout):
     """等紫鸟自动登录；字段填好后才点提交，保存账号卡片可点时点它，先处理 cookie 弹窗与登录入口。"""
     deadline = asyncio.get_running_loop().time() + timeout
-    state = await read(ctx, shop)
+    state = await read(ctx)
     submits = 0
     device_clicks = 0
     entries = 0
@@ -217,12 +231,12 @@ async def wait_login(ctx, shop, timeout):
                 return state
             switches += 1
             selector = state.get("switchAccount")
-            await ctx.tool("browser.real_click", shop=shop, selector=selector)
-            await ctx.sleep(2)
-            state = await read(ctx, shop)
+            await ctx.tool("browser.real_click", readonly=False, selector=selector)
+            await asyncio.sleep(2)
+            state = await read(ctx)
             if state.get("gate") == "LOGGED_IN" or not state.get("switchAccount"):
                 continue
-            point = await ctx.tool("browser.evaluate", shop=shop, expression=(
+            point = await ctx.tool("browser.evaluate", readonly=True, expression=(
                 f"(()=>{{const e=document.querySelector({json.dumps(selector)});"
                 "if(!e)return JSON.stringify({});const r=e.getBoundingClientRect();"
                 "return JSON.stringify({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});})()"))
@@ -231,35 +245,36 @@ async def wait_login(ctx, shop, timeout):
             except ValueError:
                 center = {}
             if center.get("x"):
-                await ctx.tool("browser.click_point", shop=shop, x=center["x"], y=center["y"])
+                await ctx.tool("browser.click_point", readonly=False,
+                               x=center["x"], y=center["y"])
         if gate in {"BLOCKED", "CAPTCHA"}:
             return state
         if gate == "SIGNIN_REQUIRED" and state.get("emailFilled") and submits < 2:
             submits += 1
-            await _click(ctx, shop, state["nextButton"])
+            await _click(ctx, state["nextButton"])
         elif gate == "PASSWORD_REQUIRED" and state.get("passwordFilled") and submits < 3:
             submits += 1
-            await _click(ctx, shop, state["nextButton"])
+            await _click(ctx, state["nextButton"])
         elif gate == "MFA_REQUIRED" and state.get("otpFilled") and submits < 4:
             submits += 1
-            await _click(ctx, shop, state["nextButton"])
+            await _click(ctx, state["nextButton"])
         elif gate == "MFA_DEVICE_REQUIRED" and device_clicks < 1:
             device_clicks += 1
             if state.get("deviceButton"):
-                await _click(ctx, shop, state["deviceButton"])
+                await _click(ctx, state["deviceButton"])
         elif gate in {"UNKNOWN", "LOGIN_URL_WITHOUT_FORM"}:
             if state.get("cookieText") and cookies < 1:
                 cookies += 1
-                await _click_text(ctx, shop, [state["cookieText"]])
+                await _click_text(ctx, [state["cookieText"]])
             elif state.get("savedAccount"):
-                await _click(ctx, shop, state["savedAccount"])
+                await _click(ctx, state["savedAccount"])
             elif state.get("signinUrl") and entries < 2:
                 entries += 1
-                await ctx.tool("browser.goto", shop=shop, url=state["signinUrl"])
+                await ctx.tool("browser.goto", readonly=False, url=state["signinUrl"])
             elif "/account-switcher" in str(state.get("loginHref") or ""):
                 return state
-        await ctx.sleep(3)
-        state = await read(ctx, shop)
+        await asyncio.sleep(3)
+        state = await read(ctx)
     return state
 
 
@@ -300,12 +315,12 @@ return JSON.stringify({found:true,x:Math.round(r.x+r.width/2),y:Math.round(r.y+r
  label:(host.getAttribute('label')||'').trim()});})()"""
 
 
-async def _wait_market_row(ctx, shop, code, seconds):
+async def _wait_market_row(ctx, code, seconds):
     """等站点行渲染出来；列表没展开时点一次分组标题。"""
     deadline = asyncio.get_running_loop().time() + seconds
     expanded = False
     while asyncio.get_running_loop().time() < deadline:
-        result = await ctx.tool("browser.evaluate", shop=shop,
+        result = await ctx.tool("browser.evaluate", readonly=True,
                                 expression=ROW_RECT_JS.replace("__CODE__", json.dumps(code))
                                 .replace("__LABELS__", json.dumps(market_names(code),
                                                                   ensure_ascii=False)))
@@ -314,28 +329,28 @@ async def _wait_market_row(ctx, shop, code, seconds):
             return point
         if not expanded:
             expanded = True
-            state = await read(ctx, shop)
+            state = await read(ctx)
             if state.get("accountCard"):
-                await ctx.tool("browser.real_click", shop=shop, selector=state["accountCard"])
-                await ctx.sleep(3)
+                await ctx.tool("browser.real_click", readonly=False, selector=state["accountCard"])
+                await asyncio.sleep(3)
                 continue
-        await ctx.sleep(2)
+        await asyncio.sleep(2)
     return None
 
 
-async def _wait_row_state(ctx, shop, code):
+async def _wait_row_state(ctx, code):
     """读一次目标站点行当前状态（是否已选中）。"""
-    result = await ctx.tool("browser.evaluate", shop=shop,
+    result = await ctx.tool("browser.evaluate", readonly=True,
                             expression=ROW_RECT_JS.replace("__CODE__", json.dumps(code))
                             .replace("__LABELS__", json.dumps(market_names(code), ensure_ascii=False)))
     return json.loads(result) if isinstance(result, str) else {}
 
 
-async def switch_market(ctx, shop, code, timeout, trace=None):
+async def switch_market(ctx, code, timeout, trace=None):
     """在店铺当前域名打开账号切换器，选中目标站点行，点底部确认，再回读落地站点。"""
     trace = trace if trace is not None else []
     label = CHINESE.get(code, code)
-    state = await read(ctx, shop)
+    state = await read(ctx)
     host = str(state.get("host") or "")
     trace.append({"step": "open", "url": str(state.get("loginHref"))[:80], "gate": state.get("gate"),
                   "name": state.get("countryText")})
@@ -347,14 +362,14 @@ async def switch_market(ctx, shop, code, timeout, trace=None):
     url = f"https://{host}{SWITCHER_PATH}"
     row = None
     for attempt in range(1, 4):
-        await ctx.tool("browser.goto", shop=shop, url=url)
-        await ctx.sleep(6)
-        row = await _wait_market_row(ctx, shop, code, min(12.0, timeout / 2))
+        await ctx.tool("browser.goto", readonly=False, url=url)
+        await asyncio.sleep(6)
+        row = await _wait_market_row(ctx, code, min(12.0, timeout / 2))
         if row:
             break
         trace.append({"step": "row-wait", "attempt": attempt, "found": False})
         if attempt < 3:
-            await ctx.sleep(2)
+            await asyncio.sleep(2)
     if not row:
         raise RuntimeError(f"站点列表刷新 3 次仍未加载出 {label} 的行（页面一直没渲染）")
     trace.append({"step": "row", "selected": bool(row.get("selected")), "inside": bool(row.get("inside")),
@@ -363,51 +378,48 @@ async def switch_market(ctx, shop, code, timeout, trace=None):
     if not row.get("selected"):
         if not row.get("inside"):
             raise RuntimeError(f"找到 {label} 的站点行，但点击位置被其它元素挡住")
-        hit = await ctx.tool("browser.evaluate", shop=shop, expression=(
+        hit = await ctx.tool("browser.evaluate", readonly=True, expression=(
             f"(()=>{{const e=document.elementFromPoint({int(row['x'])},{int(row['y'])});"
             "return e?e.tagName+'.'+String(e.className).slice(0,40):'none'})()"))
         trace.append({"step": "row-hit", "element": str(hit)[:60]})
-        await ctx.tool("browser.click_point", shop=shop, x=row["x"], y=row["y"])
-        await ctx.sleep(1)
-        after = await _wait_row_state(ctx, shop, code)
+        await ctx.tool("browser.click_point", readonly=False, x=row["x"], y=row["y"])
+        await asyncio.sleep(1)
+        after = await _wait_row_state(ctx, code)
         trace.append({"step": "row-after", "selected": bool((after or {}).get("selected"))})
     confirm = None
     for _ in range(10):
-        result = await ctx.tool("browser.evaluate", shop=shop, expression=CONFIRM_POINT_JS)
+        result = await ctx.tool("browser.evaluate", readonly=True, expression=CONFIRM_POINT_JS)
         point = json.loads(result) if isinstance(result, str) else {}
         if point.get("found"):
-            await ctx.tool("browser.click_point", shop=shop, x=point["x"], y=point["y"])
+            await ctx.tool("browser.click_point", readonly=False, x=point["x"], y=point["y"])
             confirm = point
             break
         trace.append({"step": "confirm-wait", "reason": point.get("reason")})
-        await ctx.sleep(1)
+        await asyncio.sleep(1)
     if not confirm:
         raise RuntimeError(f"选中了 {label}，但页面上没有可点的「选择账户」按钮")
     trace.append({"step": "confirm", "x": confirm.get("x"), "y": confirm.get("y")})
     # 点完确认先等页面离开选择器；切换是否真的生效由调用方用 marketplaceId 判定。
     deadline = asyncio.get_running_loop().time() + min(timeout, 20)
     while asyncio.get_running_loop().time() < deadline:
-        await ctx.sleep(2)
-        state = await read(ctx, shop)
+        await asyncio.sleep(2)
+        state = await read(ctx)
         href = str(state.get("loginHref") or "")
         if href and "/account-switcher" not in href:
             trace.append({"step": "landed", "url": href[:80]})
             return {"ok": True, "url": href}
-    state = await read(ctx, shop)
+    state = await read(ctx)
     trace.append({"step": "stuck", "url": str(state.get("loginHref"))[:80], "gate": state.get("gate")})
     raise RuntimeError(f"点了 {label} 的站点行和选择账户，页面仍停在站点选择器")
 
 
-async def _home_url(ctx, shop):
+async def _home_url(ctx):
     """店铺窗口的启动页（紫鸟给店铺配置的首页）；连接方式不提供时返回 None。"""
-    try:
-        value = await ctx.tool("browser.home", shop=shop)
-    except Exception:
-        return None
+    value = await ctx.tool("browser.home", readonly=True)
     return str(value) if value else None
 
 
-async def prepare(ctx, shop, marketplace_id, timeout, trace=None):
+async def prepare(ctx, marketplace_id, timeout, trace=None):
     """从店铺已登录的首页进入，需要时切到目标站点；返回 (页面状态, 站点代码)。"""
     code = MARKET_CODES.get(str(marketplace_id))
     host = CODE_HOSTS.get(code)
@@ -417,11 +429,11 @@ async def prepare(ctx, shop, marketplace_id, timeout, trace=None):
     # 那里才有可用的登录态和账号切换器。
     # 店铺窗口打开时就在它自己的首页上，先接住这个页面；只有不在 Seller Central 时
     # 才导航到店铺配置的首页。直接从目标站点域名起跳会触发亚马逊重新认证。
-    state = await read(ctx, shop)
+    state = await read(ctx)
     if not str(state.get("host") or "").startswith("sellercentral."):
-        start = await _home_url(ctx, shop) or f"https://{host}/"
-        await ctx.tool("browser.goto", shop=shop, url=start)
-    state = await wait_login(ctx, shop, timeout)
+        start = await _home_url(ctx) or f"https://{host}/"
+        await ctx.tool("browser.goto", readonly=False, url=start)
+    state = await wait_login(ctx, timeout)
     if state.get("gate") in {"BLOCKED", "CAPTCHA"}:
         return state, code
     if state.get("gate") == "LOGGED_IN" and name_matches(code, state.get("countryText")):
@@ -429,13 +441,13 @@ async def prepare(ctx, shop, marketplace_id, timeout, trace=None):
     # 已登录页面也会出现带邮箱的账号区，不能只凭 switchAccount 判定登录失效。
     if state.get("switchAccount") and state.get("gate") != "LOGGED_IN":
         # 卡片点了不跳转时，重新从店铺首页进入一次；人工遇到这种情况也是刷新再点。
-        start = await _home_url(ctx, shop) or f"https://{host}/"
-        await ctx.tool("browser.goto", shop=shop, url=start)
-        state = await wait_login(ctx, shop, timeout)
+        start = await _home_url(ctx) or f"https://{host}/"
+        await ctx.tool("browser.goto", readonly=False, url=start)
+        state = await wait_login(ctx, timeout)
         if state.get("switchAccount") and state.get("gate") != "LOGGED_IN":
             raise RuntimeError("登录态失效：停在亚马逊「切换账户」页，点账号卡片和刷新后仍不跳转")
-    await switch_market(ctx, shop, code, timeout, trace=trace)
-    state = await wait_login(ctx, shop, timeout)
+    await switch_market(ctx, code, timeout, trace=trace)
+    state = await wait_login(ctx, timeout)
     if state.get("switchAccount") and state.get("gate") != "LOGGED_IN":
         raise RuntimeError("登录态失效：切站点后停在亚马逊「切换账户」页，点账号卡片不跳转")
     return state, code

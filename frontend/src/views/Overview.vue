@@ -1,54 +1,80 @@
 <script setup>
 import { computed, inject, ref } from "vue";
-import { shop, taskLabel, taskStage } from "../api/platform";
-const { state, openTask, navigate } = inject("workbench");
-const term = ref("");
-const selected = ref("attention");
-const owners = computed(() => new Map(state.value.employees.map(e => [e.key, e.name])));
-const tabs = {attention:"需要处理", running:"执行中", all:"全部任务"};
-const priority = {failed:0, inactive:1, running:2, queued:3, done:4};
-function matches(task, filter) {
-  const stage = taskStage(task);
-  return filter === "all" || (filter === "attention" ? (stage === "failed" || (stage === "inactive" && !task.handler)) : stage === filter);
+import { countsFor, cronLabel, stateLabel, when } from "../api/platform";
+const { state, navigate, action, busy } = inject("workbench");
+const attention = computed(() => state.value.queue?.attention || []);
+const employees = computed(() => state.value.employees || []);
+const failed = computed(() => attention.value.length);
+const total = computed(() => failed.value >= 500 ? "500+" : String(failed.value));
+const pulls = computed(() => state.value.pulls || {});
+const error = ref("");
+
+function counts(employee) {
+  return countsFor(state.value, employee);
 }
-const rows = computed(() => {
-  const keyword = term.value.trim().toLocaleLowerCase();
-  return state.value.tasks.filter(t => matches(t, selected.value) &&
-    [t.name, owners.value.get(t.employee_key), shop(t), "#" + t.id].some(value =>
-      String(value || "").toLocaleLowerCase().includes(keyword)))
-    .sort((a,b) => priority[taskStage(a)] - priority[taskStage(b)] || b.id - a.id);
-});
-const reclaiming = computed(() => state.value.resources.filter(r => r.status === "CLOSING").length);
-const waiting = computed(() => state.value.requests.filter(r => r.kind === "ziniao.acquire" && r.status === "PENDING").length);
-function reset() { term.value = ""; selected.value = "all"; }
+function pullOf(key) {
+  return pulls.value[key];
+}
+function pullText(key) {
+  const row = pullOf(key);
+  if (!row) return "尚未拉取";
+  return `${stateLabel(row.status)} · ${when(row.finished_at || row.started_at)}`;
+}
+async function toggleAuto() {
+  error.value = "";
+  try {
+    await action("auto", { enabled: !state.value.auto });
+  } catch (e) {
+    error.value = e.message;
+  }
+}
 </script>
 <template>
-  <div class="ap-heading"><div><h1>工作总览</h1>
-    <p>{{ owners.size }} 位员工，共 {{ state.tasks.length }} 项任务</p></div>
-    <button class="ap-btn" @click="navigate({menu:'employees'})">查看员工</button>
-  </div>
-  <div class="overview-layout">
-    <section class="work-list">
-      <div class="list-title"><h2>任务清单</h2><input type="search" class="work-search" v-model="term" placeholder="搜索任务、员工或店铺" aria-label="搜索任务、员工或店铺" /></div>
-      <div class="ap-tabs inbox-tabs" aria-label="任务范围">
-        <button v-for="(label,key) in tabs" :key="key" :aria-pressed="selected === key" @click="selected = key">{{ label }} <b>{{ state.tasks.filter(t => matches(t,key)).length }}</b></button>
-      </div>
-      <button v-for="t in rows" :key="t.id" class="inbox-row" @click="openTask(t)">
-        <span class="inbox-name"><strong>{{ t.name }}</strong><small>任务 #{{ t.id }} · {{ owners.get(t.employee_key) || t.employee_key }}<template v-if="shop(t) !== '无店铺'"> · {{ shop(t) }}</template></small></span>
-        <span :class="['ap-badge',taskStage(t)]">{{ taskLabel(t) }}</span><span aria-hidden="true">›</span>
+  <div class="ap-heading">
+    <div>
+      <h1>总览</h1>
+      <p>失败和需人工的明细放在最前面；其余信息都是次要的。</p>
+    </div>
+    <div class="auto-row">
+      <span :class="['ap-badge', state.auto ? 'succeeded' : 'queued']">自动任务：{{ state.auto ? "开" : "停" }}</span>
+      <button class="ap-btn" :class="{ paused: !state.auto }" :disabled="busy" @click="toggleAuto">
+        {{ state.auto ? "停止自动任务" : "开启自动任务" }}
       </button>
-      <div v-if="!rows.length" class="ap-empty">
-        <p>{{ term ? '没有匹配的任务' : !state.tasks.length ? '工作台还没有任务' : selected === 'attention' ? '当前没有需要处理的任务' : '当前没有执行中的任务' }}</p>
-        <button v-if="state.tasks.length" class="ap-link" @click="reset">查看全部任务</button>
-        <button v-else class="ap-link" @click="navigate({menu:'employees'})">前往员工目录</button>
-      </div>
-    </section>
-    <aside class="resource-brief">
-      <h2>紫鸟窗口</h2>
-      <div class="window-count"><b>{{ state.resources.filter(r => r.status !== 'CLOSED').length }}</b> 个窗口占用中</div>
-      <dl><div><dt>等待窗口</dt><dd>{{ waiting }} 项</dd></div>
-          <div><dt>回收中</dt><dd>{{ reclaiming }} 个</dd></div></dl>
-      <button class="ap-link" @click="navigate({menu:'resources'})">查看资源与队列</button>
-    </aside>
+    </div>
   </div>
+  <p v-if="error" class="ap-issue" role="alert">{{ error }}</p>
+
+  <button class="ap-big" @click="navigate({ menu: 'employees', attention: '1' })">
+    <strong>{{ total }}</strong>
+    <span>{{ stateLabel("FAILED") }} + {{ stateLabel("NEEDS_REVIEW") }}</span>
+    <small>点击查看这些明细 →</small>
+  </button>
+
+  <section class="stage-panel" style="margin-top: 22px">
+    <div class="stage-head">
+      <div><h2>员工</h2><p>每张卡片只汇总当前队列、今日成功和失败/需人工；最近一次拉取显示在底部。</p></div>
+      <span class="ap-muted">{{ employees.length }} 位员工</span>
+    </div>
+    <div v-if="employees.length" class="employee-grid" style="padding: 18px 20px">
+      <button v-for="employee in employees" :key="employee.key" class="employee-card"
+              @click="navigate({ menu: 'employees', owner: employee.key })">
+        <div>
+          <h2>{{ employee.name }}</h2>
+          <p class="ap-muted">{{ cronLabel(employee.cron) }} · {{ employee.needs_window ? "需要紫鸟窗口" : "不需要窗口" }}</p>
+        </div>
+        <div class="employee-counts">
+          <div><b>{{ counts(employee.key).QUEUED }}</b><span>{{ stateLabel("QUEUED") }}</span></div>
+          <div><b>{{ counts(employee.key).RUNNING }}</b><span>{{ stateLabel("RUNNING") }}</span></div>
+          <div><b>{{ counts(employee.key).SUCCEEDED_TODAY }}</b><span>今日{{ stateLabel("SUCCEEDED") }}</span></div>
+          <div><b>{{ counts(employee.key).FAILED }}</b><span>{{ stateLabel("FAILED") }}</span></div>
+          <div><b>{{ counts(employee.key).NEEDS_REVIEW }}</b><span>{{ stateLabel("NEEDS_REVIEW") }}</span></div>
+        </div>
+        <div class="employee-pull">
+          最近拉取：<strong>{{ pullText(employee.key) }}</strong>
+          <template v-if="pullOf(employee.key)?.reason"> · {{ pullOf(employee.key).reason }}</template>
+        </div>
+      </button>
+    </div>
+    <div v-else class="empty">还没有成功加载的员工。先在员工目录补 manifest。</div>
+  </section>
 </template>

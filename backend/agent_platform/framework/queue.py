@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import time
 from typing import Any, Callable, Literal
@@ -54,7 +55,6 @@ CREATE TABLE IF NOT EXISTS detail_run (
 );
 CREATE INDEX IF NOT EXISTS detail_run_task ON detail_run(detail_task_id, id);
 """
-
 QUEUED = "QUEUED"
 RUNNING = "RUNNING"
 SUCCEEDED = "SUCCEEDED"
@@ -65,7 +65,6 @@ REQUEUED = "REQUEUED"
 
 # 临时故障的重试节奏：第 1/2/3 轮各等一次，第 4 次不再等，直接记失败。
 TRANSIENT_DELAYS = (60, 300, 900)
-
 
 @dataclass(frozen=True)
 class Claim:
@@ -287,10 +286,21 @@ class DetailQueue:
 
     def snapshot(self, employee: str | None = None) -> dict:
         scope, params = ("employee_key=?", (employee,)) if employee is not None else ("1=1", ())
+        local = datetime.fromtimestamp(self.clock(), timezone.utc).astimezone()
+        day = local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
         def rows(sql: str, extra: tuple) -> list[dict]:
             return [self._brief(row) for row in self.store.all(sql, (*params, *extra))]
 
+        counts = {row["employee_key"]: {
+            QUEUED: int(row["queued"]), RUNNING: int(row["running"]),
+            "SUCCEEDED_TODAY": int(row["succeeded"]), FAILED: int(row["failed"]),
+            NEEDS_REVIEW: int(row["needs_review"])} for row in self.store.all(
+            f"SELECT employee_key, SUM(status='{QUEUED}') AS queued, "
+            f"SUM(status='{RUNNING}') AS running, "
+            f"SUM(status='{SUCCEEDED}' AND updated_at>=?) AS succeeded, "
+            f"SUM(status='{FAILED}') AS failed, SUM(status='{NEEDS_REVIEW}') AS needs_review "
+            f"FROM detail_task WHERE {scope} GROUP BY employee_key", (day, *params))}
         return {
             "queued": rows(f"SELECT * FROM detail_task WHERE {scope} AND status=? "
                            "ORDER BY queue_seq, id", (QUEUED,)),
@@ -298,6 +308,9 @@ class DetailQueue:
                             (RUNNING,)),
             "recent": rows(f"SELECT * FROM detail_task WHERE {scope} AND last_result<>'' "
                            "ORDER BY updated_at DESC, id DESC LIMIT ?", (20,)),
+            "counts": counts,
+            "attention": rows(f"SELECT * FROM detail_task WHERE {scope} AND status IN (?,?) "
+                              "ORDER BY updated_at DESC, id DESC LIMIT ?", (FAILED, NEEDS_REVIEW, 500)),
         }
 
     # ---------- 内部 ----------
@@ -332,4 +345,5 @@ class DetailQueue:
                 "business_key": row["business_key"], "sid": row["sid"],
                 "status": row["status"], "reason": row["reason"],
                 "attempts": int(row["attempts"]), "window_waits": int(row["window_waits"]),
-                "transient_rounds": int(row["transient_rounds"]), "payload": _load(row["payload"])}
+                "transient_rounds": int(row["transient_rounds"]), "payload": _load(row["payload"]),
+                "updated_at": row["updated_at"], "last_result": row["last_result"]}

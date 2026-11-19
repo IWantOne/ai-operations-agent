@@ -1,17 +1,7 @@
 {
-  "employee": {
-    "key": "fba",
-    "name": "FBA 成本管控员",
-    "description": "拉取 Amazon 成本候选，处理时计算、提交并只读回查"
-  },
-  "tasks": [
-    {
-      "name": "FBA 成本核查",
-      "task_key": "fba.pull",
-      "handler": "fba.pull",
-      "input": {"sid": "", "max_pages": 40, "max_markets": 20},
-      "timeout_seconds": 1800,
-      "schedules": []
-    }
-  ]
+  "key": "fba",
+  "name": "FBA 成本管控员",
+  "cron": "0 8 * * *",
+  "needs_window": true,
+  "allow_submit": false
 }

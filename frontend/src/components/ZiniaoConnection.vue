@@ -1,5 +1,5 @@
 <script setup>
-import { inject, ref } from "vue";
+import { inject, onMounted, ref } from "vue";
 import { request } from "../api/platform";
 const { state, refresh, navigate } = inject("workbench");
 const current = state.value.connection || {};
@@ -26,8 +26,17 @@ async function detectPort() {
 }
 const busy = ref(false), message = ref(""), failed = ref(false);
 const open = ref(false);
-const headless = ref(Boolean(state.value.settings?.windows?.headless));
+const headless = ref(false);
 const displayBusy = ref(false), displayMessage = ref("");
+async function loadSettings() {
+  try {
+    const data = await request("settings");
+    headless.value = Boolean(data.windows?.headless);
+  } catch (e) {
+    displayMessage.value = e.message;
+  }
+}
+onMounted(loadSettings);
 async function saveDisplay() {
   if (displayBusy.value) return;
   displayBusy.value = true;

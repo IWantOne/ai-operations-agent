@@ -5,7 +5,7 @@ import { payload, summary, operationLabel } from "../api/logPresentation";
 
 const { route } = inject("workbench");
 const definitions = ref({modules:{}, event_types:{}, providers:{}, levels:{}});
-const emptyFilters = () => ({ module: "", event_type: "", provider: "", level: "", category: "", execution_id: "", call_id: "", q: "", since: "", end: "" });
+const emptyFilters = () => ({ module: "", event_type: "", provider: "", level: "", detail_id: "", employee: "", call_id: "", q: "", since: "", end: "" });
 const filters = ref(emptyFilters());
 const applied = ref({});
 const items = ref([]), total = ref(0), page = ref(1), loading = ref(false), error = ref("");
@@ -18,6 +18,17 @@ function formatted(row) {
   const data = payload(row);
   return data === null ? row.content : JSON.stringify(data, null, 2);
 }
+function detailOf(row) {
+  const data = payload(row) || {};
+  return { id: data.detail_id, employee: data.employee };
+}
+function matchDetail(row) {
+  const data = payload(row) || {};
+  const detail = applied.value.detail_id;
+  const employee = applied.value.employee;
+  return (!detail || String(data.detail_id ?? "") === String(detail)) &&
+    (!employee || String(data.employee ?? "") === String(employee));
+}
 async function load(target = 1, fresh = false) {
   controller?.abort();
   const current = new AbortController();
@@ -29,9 +40,10 @@ async function load(target = 1, fresh = false) {
   try {
     const data = await request("logs/query?" + query, { signal: current.signal });
     if (controller !== current) return;
-    items.value = data.items;
+    const rows = data.items.filter(matchDetail);
+    items.value = rows;
     if (data.definitions) definitions.value = data.definitions;
-    total.value = data.total;
+    total.value = (applied.value.detail_id || applied.value.employee) ? rows.length : data.total;
     page.value = data.page;
     snapshotUntil.value = data.until;
     updated.value = new Date().toLocaleTimeString("zh-CN");
@@ -56,8 +68,8 @@ function reset() {
   filters.value = emptyFilters();
   search();
 }
-watch(() => route.value.execution_id, (id) => {
-  filters.value.execution_id = id || "";
+watch(() => route.value.detail_id, (id) => {
+  filters.value.detail_id = id || "";
   search();
 }, { immediate: true });
 onUnmounted(() => controller?.abort());
@@ -69,14 +81,14 @@ onUnmounted(() => controller?.abort());
       <h1>日志</h1>
       <button class="ap-btn" :disabled="loading" @click="load(1, true)">刷新日志</button>
     </div>
-    <p class="log-guide">记录模块说明谁记录，事件类型说明发生了什么。紫鸟是外部数据来源；接口响应不等于任务成功。</p>
+    <p class="log-guide">记录模块说明谁记录，事件类型说明发生了什么。紫鸟是外部数据来源；接口响应不等于任务成功。明细 ID / 员工筛选按日志内容匹配当前页。</p>
     <form class="log-filters" @submit.prevent="search">
       <label>记录模块<select v-model="filters.module"><option value="">全部模块</option><option v-for="(label,key) in definitions.modules" :key="key" :value="key">{{ label }}</option></select></label>
       <label>事件类型<select v-model="filters.event_type"><option value="">全部类型</option><option v-for="(label,key) in definitions.event_types" :key="key" :value="key">{{ label }}</option></select></label>
       <label>数据来源<select v-model="filters.provider"><option value="">全部来源</option><option v-for="(label,key) in definitions.providers" :key="key" :value="key">{{ label }}</option></select></label>
       <label>级别<select v-model="filters.level"><option value="">全部级别</option><option v-for="(label,key) in definitions.levels" :key="key" :value="key">{{ label }}</option></select></label>
-      <label>诊断标记<select v-model="filters.category"><option value="">不限标记</option><option value="UNKNOWN">资源结果未确认</option></select></label>
-      <label>执行 ID<input v-model="filters.execution_id" type="number" min="1" step="1" placeholder="全部执行" /></label>
+      <label>明细 ID<input v-model="filters.detail_id" type="text" placeholder="全部明细" /></label>
+      <label>员工<input v-model="filters.employee" type="text" maxlength="128" placeholder="全部员工" /></label>
       <label>调用 ID<input v-model="filters.call_id" type="text" maxlength="128" placeholder="全部调用" /></label>
       <label>开始时间<input v-model="filters.since" type="datetime-local" step="1" /></label>
       <label>结束时间<input v-model="filters.end" type="datetime-local" step="1" /></label>
@@ -87,21 +99,20 @@ onUnmounted(() => controller?.abort());
     <div class="log-count" aria-live="polite"><span>{{ loading ? '正在读取…' : `共 ${total} 条` }}</span><span v-if="updated">最近读取 {{ updated }} · 按时间从新到旧</span></div>
     <div class="log-table-wrap" :aria-busy="loading">
       <table class="log-table">
-        <thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">记录模块 / 类型</th><th scope="col">数据来源 / 级别</th><th scope="col">关联</th><th scope="col">结果与内容</th><th scope="col">详情</th></tr></thead>
+        <thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">记录模块 / 类型</th><th scope="col">数据来源 / 级别</th><th scope="col">明细 / 员工</th><th scope="col">结果与内容</th><th scope="col">详情</th></tr></thead>
         <tbody>
           <template v-for="row in items" :key="identity(row)">
             <tr>
               <td class="log-time">{{ stamp(row.occurred_at) }}</td>
-              <td class="log-operation">{{ row.event_label || row.action }}<small v-if="operationLabel(row)">{{ operationLabel(row) }}</small><small v-if="row.category === 'UNKNOWN'" class="log-error">资源结果未确认</small></td>
+              <td class="log-operation">{{ row.event_label || row.action }}<small v-if="operationLabel(row)">{{ operationLabel(row) }}</small></td>
               <td>{{ definitions.modules[row.module] || row.source }}<small>{{ definitions.event_types[row.event_type] || '未登记事件' }}</small></td>
               <td>{{ definitions.providers[row.provider] || '未标注' }}<small :class="{ 'log-error': row.level === 'ERROR' }">{{ definitions.levels[row.level] || row.level }}</small></td>
-              <td class="log-relations"><span v-if="row.execution_id">执行 #{{ row.execution_id }}</span><span v-if="row.task_id">任务 #{{ row.task_id }}</span><span v-if="row.borrow_id">申请 #{{ row.borrow_id }}</span><span v-if="!row.execution_id && !row.task_id && !row.borrow_id">—</span></td>
+              <td class="log-relations"><span v-if="detailOf(row).id">明细 #{{ detailOf(row).id }}</span><span v-if="detailOf(row).employee">{{ detailOf(row).employee }}</span><span v-if="!detailOf(row).id && !detailOf(row).employee">—</span></td>
               <td><div class="log-preview">{{ summary(row) }}</div></td>
               <td><button class="ap-link" :aria-expanded="expanded === identity(row)" :aria-controls="'log-' + identity(row)" @click="expanded = expanded === identity(row) ? '' : identity(row)">{{ expanded === identity(row) ? '收起' : '展开' }}</button></td>
             </tr>
             <tr v-if="expanded === identity(row)" :id="'log-' + identity(row)" class="log-details"><td colspan="7">
               <p>存储记录 {{ row.source }} #{{ row.id }} · 事件代码 {{ row.action }} · 原级别 {{ row.level }}<span v-if="row.call_id"> · 调用 {{ row.call_id }}</span></p>
-              <p v-if="row.category === 'UNKNOWN'">资源结果未确认是事件发生时的诊断标记，不代表当前状态。具体原因见下方原始内容。</p>
               <template v-if="payload(row)?.traceback"><strong>异常堆栈</strong><pre>{{ payload(row).traceback }}</pre></template>
               <strong>完整内容</strong><pre>{{ formatted(row) }}</pre>
               <details><summary>存储原文</summary><pre>{{ row.content }}</pre></details>

@@ -1,8 +1,9 @@
-"""FBA 成本提交：复核、模板下限、导出官方模板、上传一次、跨来源回读。
+"""FBA 成本提交：复核、模板下限、导出官方模板、按批次上传一次、跨来源回读。
 
-未授权（allow_submit 不为 true）直接拒绝，不改任何状态。
-上传前先落批次与预留；上传失败或回读不一致只回查，不重复上传。
+提交闸门只认 manifest 顶层的 allow_submit；为 false 时只生成 Excel 并交人提交。
+上传前 mark_submitted；上传失败或回读不一致不再重复上传，只回查。
 """
+import asyncio
 import base64
 import json
 from datetime import datetime, timezone
@@ -13,42 +14,51 @@ from uuid import uuid4
 from . import browser, page, repository, rules, workbook
 from .audit import item_of
 from .browser import evaluate
-from ...connectors import amazon
 
 ROOT = Path(__file__).resolve().parents[4]
 EVIDENCE = ROOT / "data" / "fba"
 CHUNK = 12000
+LANGUAGE = "zh_CN"
 
 
-def _download(url, target, timeout):
-    content = amazon.download(url, timeout)["body"]
+def allow_submit():
+    """提交闸门只认 manifest 顶层 allow_submit；缺字段或类型不对直接报错。"""
+    manifest = json.loads(Path(__file__).with_name("manifest.json").read_text(encoding="utf-8"))
+    value = manifest.get("allow_submit")
+    if type(value) is not bool:
+        raise ValueError("manifest.allow_submit 必须是显式布尔值")
+    return value
+
+
+async def _download(ctx, erp, url, target, timeout):
+    result = await ctx.call(asyncio.to_thread, erp.download, url, timeout, readonly=True)
+    content = result["body"]
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(content)
     return len(content)
 
 
-def _group(rows):
-    """一次只处理一个批次：同商户、同站点、同币种。"""
-    if not rows:
-        return []
-    first = rows[0]
-    return [row for row in rows
-            if (row["merchant"], row["marketplace"], row["currency"])
-            == (first["merchant"], first["marketplace"], first["currency"])]
+def _groups(rows):
+    """同一批次只包含同商户、同站点、同币种；按出现顺序返回全部批次。"""
+    groups = {}
+    for row in rows:
+        key = (row["merchant"], row["marketplace"], row["currency"])
+        groups.setdefault(key, []).append(row)
+    return list(groups.values())
 
 
-async def _stage(ctx, shop, content):
+async def _stage(ctx, content):
     """把文件按块放进页面内存，返回上传所需的键与长度。"""
     key = uuid4().hex
     encoded = base64.b64encode(content).decode()
-    await evaluate(ctx, shop,
+    await evaluate(ctx,
                    f"window.__fbaUpload=window.__fbaUpload||{{}};"
                    f"window.__fbaUpload[{json.dumps(key)}]={{parts:[],length:0}};"
                    "JSON.stringify({ready:true})")
     offset = 0
     for start in range(0, len(encoded), CHUNK):
         piece = encoded[start:start + CHUNK]
-        await evaluate(ctx, shop, page.STAGE
+        await evaluate(ctx, page.STAGE
                        .replace("__KEY__", json.dumps(key))
                        .replace("__OFFSET__", str(offset))
                        .replace("__CHUNK__", json.dumps(piece)))
@@ -84,50 +94,74 @@ def _template_floors(original, changes):
     return keep, rejected, floors
 
 
-def register(manager):
-    async def submit(ctx):
-        if ctx.input.get("allow_submit") is not True:
-            raise ValueError("未授权提交：需在任务输入里显式设置 allow_submit=true")
-        sid = str(ctx.input.get("sid") or "").strip()
-        if not sid:
-            raise ValueError("需要指定店铺 sid")
-        limit = int(ctx.input.get("limit", 1))
-        max_pages = int(ctx.input.get("max_pages", 40))
-        rows = _group(repository.prepared(manager, limit))
-        if not rows:
-            ctx.log("fba_batch_failed", {"reason": "没有可提交的候选"})
-            return {"prepared": 0, "uploaded": 0}
-        merchant, marketplace, currency = (rows[0]["merchant"], rows[0]["marketplace"],
-                                           rows[0]["currency"])
-        todo = [row for row in rows if not repository.attempt_exists(
-            manager, merchant, marketplace, row["fnsku"])]
-        if not todo:
-            ctx.log("fba_batch_failed", {"reason": "候选都已有提交记录，只回查"})
-            return {"prepared": 0, "uploaded": 0}
+def _exclude(ctx, store, candidate, state, reason, marketplace):
+    repository.mark_candidate(store, candidate["business_key"], state, reason)
+    ctx.log("fba_candidate_excluded", {
+        "marketplace": marketplace, "fnsku": candidate["fnsku"],
+        "state": state, "reason": reason})
 
-        lease = await ctx.step_window(sid)
-        shop = lease["shop_id"]
+
+def _save_batch(ctx, entry):
+    batches = list(ctx.progress.get("batches", []))
+    batches.append(entry)
+    ctx.save_progress({**ctx.progress, "batches": batches})
+
+
+def _completed(ctx, allow_submit):
+    """已完成的批次：提交过的；或只生成 Excel 且当前仍未授权提交的。"""
+    done = {}
+    for entry in ctx.progress.get("batches", []):
+        if entry.get("submitted") or not allow_submit:
+            done[entry["batch_key"]] = entry
+    return done
+
+
+async def submit(ctx, erp, keys, *, allow_submit, max_pages=40):
+    """按候选业务键逐批提交；返回本店铺的提交、回读与 Excel 结果。"""
+    store = ctx.services.store
+    timing = ctx.services.timing.read()
+    rows = repository.by_keys(store, keys)
+    stats = {"prepared": len(rows), "submitted": 0, "verified": 0, "document": 0,
+             "unknown": 0, "excluded": 0, "excel": []}
+    if not rows:
+        return stats
+    done = _completed(ctx, allow_submit)
+    for entry in done.values():
+        if entry.get("excel"):
+            stats["excel"].append(entry["excel"])
+    for group in _groups(rows):
+        merchant, marketplace, currency = (group[0]["merchant"], group[0]["marketplace"],
+                                           group[0]["currency"])
+        batch_key = f"{merchant}|{marketplace}|{currency}"
+        if batch_key in done:
+            continue
+        todo = [row for row in group if not repository.attempt_exists(
+            store, merchant, marketplace, row["fnsku"])]
+        if not todo:
+            continue
+        candidates = {row["fnsku"]: row for row in todo}
+        changes = []
         batch_id = None
         reserved = False
+        reserved_candidates = []
         try:
-            origin = await browser.goto_cost(ctx, shop)
-            await browser.select_market(ctx, shop, marketplace)
-            catalog = await evaluate(ctx, shop, page.CATALOG)
+            origin = await browser.goto_cost(ctx)
+            await browser.select_market(ctx, marketplace)
+            catalog = await evaluate(ctx, page.CATALOG)
             entry = next((item for item in catalog["marketplaces"]
                           if item["id"] == marketplace), None)
             if not entry or merchant not in entry["merchants"]:
                 raise RuntimeError("当前账号的市场/商户与候选不一致")
-            await evaluate(ctx, shop, page.SCOPE.replace("__INPUT__", json.dumps({
+            await evaluate(ctx, page.SCOPE.replace("__INPUT__", json.dumps({
                 "marketplaceId": marketplace, "merchantId": merchant})))
 
             # 提交前重新读一次：资格、身份、金额都必须与候选一致；变化的行排除，不整批作废。
             observed_at = datetime.now(timezone.utc).isoformat()
-            summary = await evaluate(ctx, shop, page.SUMMARY.replace("__INPUT__", json.dumps({
+            summary = await evaluate(ctx, page.SUMMARY.replace("__INPUT__", json.dumps({
                 "marketplaceId": marketplace, "merchantId": merchant, "maxPages": max_pages})))
             by_fnsku = {row.get("fnsku"): row for row in summary.get("items") or []}
-            timing = manager.timing_settings.read()
             fresh = timing["fba_current_cost_max_age_seconds"]
-            changes, dropped = [], []
+            dropped = []
             for candidate in todo:
                 row = by_fnsku.get(candidate["fnsku"])
                 if row is None:
@@ -139,7 +173,7 @@ def register(manager):
                 proposal = rules.plan(item, max_source_age=timing["fba_cost_source_max_age_seconds"])
                 decision = rules.checked_candidate(
                     item, proposal, fresh_cost_age=fresh,
-                    floors=repository.floors(manager, key))
+                    floors=repository.floors(store, key))
                 if (decision.get("state") != "PREPARED_NOT_SUBMITTED"
                         or decision.get("candidate") != candidate["candidate"]
                         or str(row.get("rmsCost")) != candidate["before_cost"]):
@@ -151,19 +185,15 @@ def register(manager):
                 changes.append({"fnsku": candidate["fnsku"], "asin": candidate["asin"],
                                 "currency": currency, "target": candidate["candidate"]})
             for candidate, reason in dropped:
-                repository.mark_candidate(
-                    manager, candidate["business_key"],
-                    "NEEDS_PRECISION_DECISION" if "日元" in reason else "EXCLUDED_BY_SKILL", reason)
-                ctx.log("fba_candidate_excluded", {
-                    "marketplace": marketplace, "fnsku": candidate["fnsku"],
-                    "state": "EXCLUDED", "reason": reason})
+                state = "NEEDS_PRECISION_DECISION" if "日元" in reason else "EXCLUDED_BY_SKILL"
+                _exclude(ctx, store, candidate, state, reason, marketplace)
+                stats["excluded"] += 1
             if not changes:
                 ctx.log("fba_batch_failed", {"reason": "复核后没有可提交的候选"})
-                return {"prepared": 0, "uploaded": 0}
+                continue
 
-            language = ctx.input.get("language") or "zh_CN"
-            report = await evaluate(ctx, shop, page.REPORT.replace("__INPUT__", json.dumps({
-                "marketplaceId": marketplace, "merchantId": merchant, "language": language})))
+            report = await evaluate(ctx, page.REPORT.replace("__INPUT__", json.dumps({
+                "marketplaceId": marketplace, "merchantId": merchant, "language": LANGUAGE})))
             if not report.get("readyToDownload") or not report.get("location"):
                 raise RuntimeError("官方报告未就绪，未提交")
 
@@ -171,51 +201,50 @@ def register(manager):
             folder = EVIDENCE / batch_id
             original = folder / "original.xlsx"
             prepared = folder / "prepared.xlsx"
-            _download(report["location"], original, timing["fba_report_download_seconds"])
+            await _download(ctx, erp(), report["location"], original,
+                            timing["fba_report_download_seconds"])
             changes, rejected, floors = _template_floors(original, changes)
             for fnsku, reason in rejected.items():
-                row = next((item for item in todo if item["fnsku"] == fnsku), None)
+                row = candidates.get(fnsku)
                 if row is not None:
-                    repository.mark_candidate(manager, row["business_key"], "EXCLUDED_BY_SKILL", reason)
-                    ctx.log("fba_candidate_excluded", {
-                        "marketplace": marketplace, "fnsku": fnsku, "state": "EXCLUDED",
-                        "reason": reason})
+                    _exclude(ctx, store, row, "EXCLUDED_BY_SKILL", reason, marketplace)
+                    stats["excluded"] += 1
             if not changes:
                 ctx.log("fba_batch_failed", {"reason": "模板下限校验后没有可提交的候选"})
-                return {"prepared": 0, "uploaded": 0}
+                continue
             written = workbook.prepare(original, prepared, changes, marketplace=marketplace)
             for floor in floors:
-                row = next((item for item in todo if item["fnsku"] == floor["fnsku"]), None)
+                row = candidates.get(floor["fnsku"])
                 if row is None:
                     continue
-                repository.add_observation(manager, {
+                repository.add_observation(store, {
                     "business_key": row["business_key"], "merchant": merchant,
                     "marketplace": marketplace, "fnsku": floor["fnsku"], "currency": currency,
                     "kind": floor["kind"], "amount": floor["amount"],
                     "evidence": str(original), "observed_at": observed_at})
             content = prepared.read_bytes()
 
-            repository.create_batch(manager, {
+            if not allow_submit:
+                stats["excel"].append(str(prepared))
+                _save_batch(ctx, {"batch_key": batch_key, "excel": str(prepared),
+                                  "submitted": False})
+                continue
+
+            repository.create_batch(store, {
                 "batch_id": batch_id, "merchant": merchant, "marketplace": marketplace,
                 "currency": currency, "workbook_sha256": written["preparedSha256"],
                 "original_sha256": written["originalSha256"], "status": "RESERVED",
                 "reason": "", "workbook_path": str(prepared)})
             reserved = True
             attempts = []
-            reserved_candidates = []
             for change in changes:
-                candidate = next((item for item in todo if item["fnsku"] == change["fnsku"]), None)
-                if candidate is not None:
-                    reserved_candidates.append(candidate)
-                attempt_id = repository.create_attempt(manager, {
-                    "batch_id": batch_id, "sid": sid, "merchant": merchant,
+                candidate = candidates[change["fnsku"]]
+                reserved_candidates.append(candidate)
+                attempt_id = repository.create_attempt(store, {
+                    "batch_id": batch_id, "sid": ctx.item.sid, "merchant": merchant,
                     "marketplace": marketplace, "fnsku": change["fnsku"],
-                    "asin": change["asin"],
-                    "msku": next((candidate["msku"] for candidate in todo
-                                  if candidate["fnsku"] == change["fnsku"]), ""),
-                    "target": change["target"],
-                    "before_cost": next((candidate["before_cost"] for candidate in todo
-                                         if candidate["fnsku"] == change["fnsku"]), ""),
+                    "asin": change["asin"], "msku": candidate["msku"],
+                    "target": change["target"], "before_cost": candidate["before_cost"],
                     "currency": currency, "state": "RESERVED",
                     "evidence": json.dumps({"original": str(original), "prepared": str(prepared),
                                             "originalSha256": written["originalSha256"],
@@ -227,24 +256,25 @@ def register(manager):
             ctx.log("fba_batch_reserved", {"batch": batch_id, "marketplace": marketplace,
                                             "rows": len(changes)})
 
-            repository.update_batch(manager, batch_id, status="STARTED")
+            repository.update_batch(store, batch_id, status="STARTED")
             for _change, attempt_id in attempts:
-                repository.update_attempt(manager, attempt_id, state="STARTED")
+                repository.update_attempt(store, attempt_id, state="STARTED")
             ctx.log("fba_batch_started", {"batch": batch_id})
-            staged = await _stage(ctx, shop, content)
-            uploaded = await evaluate(ctx, shop, page.UPLOAD.replace("__INPUT__", json.dumps({
+            staged = await _stage(ctx, content)
+            ctx.mark_submitted()
+            uploaded = await evaluate(ctx, page.UPLOAD.replace("__INPUT__", json.dumps({
                 "key": staged["key"], "encoded": staged["encoded"], "bytes": staged["bytes"],
                 "sha256": written["preparedSha256"], "marketplaceId": marketplace,
                 "merchantId": merchant, "batchId": batch_id})))
             if uploaded.get("putStatus") != 200:
                 raise RuntimeError(f"模板上传未成功：{uploaded}")
-            repository.update_batch(manager, batch_id, status="UPLOADED")
+            repository.update_batch(store, batch_id, status="UPLOADED")
             for _change, attempt_id in attempts:
-                repository.update_attempt(manager, attempt_id, state="UPLOADED")
+                repository.update_attempt(store, attempt_id, state="UPLOADED")
             ctx.log("fba_batch_uploaded", {"batch": batch_id, "bytes": uploaded.get("bytes")})
 
-            await ctx.sleep(timing["fba_readback_wait_seconds"])
-            readback = await evaluate(ctx, shop, page.READBACK.replace("__INPUT__", json.dumps({
+            await asyncio.sleep(timing["fba_readback_wait_seconds"])
+            readback = await evaluate(ctx, page.READBACK.replace("__INPUT__", json.dumps({
                 "marketplaceId": marketplace, "merchantId": merchant,
                 "fnskus": [change["fnsku"] for change in changes], "maxPages": max_pages})))
             found = readback.get("found") or {}
@@ -253,8 +283,7 @@ def register(manager):
             for change, attempt_id in attempts:
                 row = found.get(change["fnsku"])
                 item = {"fnsku": change["fnsku"], "asin": change["asin"],
-                        "msku": next((candidate["msku"] for candidate in todo
-                                      if candidate["fnsku"] == change["fnsku"]), ""),
+                        "msku": candidates[change["fnsku"]]["msku"],
                         "currency": currency}
                 verdict = rules.verdict(row, item, change["target"])
                 receipt = receipts.get((row or {}).get("receiptKey") or "") if row else None
@@ -267,10 +296,10 @@ def register(manager):
                                       "scannedItems": readback.get("scannedItems")},
                                      ensure_ascii=False)
                 if verdict["state"] == "SUBMISSION_ACCEPTED":
-                    repository.update_attempt(manager, attempt_id, state="VERIFIED", readback=payload)
-                    repository.mark_candidate(manager, _business_key(merchant, marketplace,
-                                                                     change["fnsku"]), "APPROVED", "")
-                    repository.add_observation(manager, {
+                    repository.update_attempt(store, attempt_id, state="VERIFIED", readback=payload)
+                    repository.mark_candidate(store, _business_key(merchant, marketplace,
+                                                                   change["fnsku"]), "APPROVED", "")
+                    repository.add_observation(store, {
                         "business_key": _business_key(merchant, marketplace, change["fnsku"]),
                         "merchant": merchant, "marketplace": marketplace,
                         "fnsku": change["fnsku"], "currency": currency,
@@ -278,16 +307,16 @@ def register(manager):
                         "evidence": f"readback:{batch_id}", "observed_at": observed_at})
                     verified += 1
                 elif verdict["state"] == "DOCUMENT_REQUIRED":
-                    repository.update_attempt(manager, attempt_id,
+                    repository.update_attempt(store, attempt_id,
                                               state="DOCUMENT_REQUIRED", readback=payload)
-                    repository.mark_candidate(manager, _business_key(merchant, marketplace,
-                                                                     change["fnsku"]),
+                    repository.mark_candidate(store, _business_key(merchant, marketplace,
+                                                                   change["fnsku"]),
                                               "SKIPPED_DOCUMENT_REQUIRED", "需证明文件")
                     document += 1
                 else:
-                    repository.update_attempt(manager, attempt_id, state="UNKNOWN", readback=payload)
-                    repository.mark_candidate(manager, _business_key(merchant, marketplace,
-                                                                     change["fnsku"]),
+                    repository.update_attempt(store, attempt_id, state="UNKNOWN", readback=payload)
+                    repository.mark_candidate(store, _business_key(merchant, marketplace,
+                                                                   change["fnsku"]),
                                               "UNKNOWN", verdict.get("reason") or "回查未确认")
                     unknown += 1
             if unknown:
@@ -296,35 +325,34 @@ def register(manager):
                 state, reason = "DOCUMENT_REQUIRED", "部分候选需证明文件"
             else:
                 state, reason = "VERIFIED", ""
-            repository.update_batch(manager, batch_id, status=state, reason=reason)
+            repository.update_batch(store, batch_id, status=state, reason=reason)
             if state == "VERIFIED":
                 ctx.log("fba_batch_verified", {"batch": batch_id, "rows": verified})
             else:
                 ctx.log("fba_batch_failed", {"batch": batch_id, "verified": verified,
                                               "document": document, "unknown": unknown})
-            return {"prepared": len(changes), "uploaded": 1, "verified": verified,
-                    "document": document, "unknown": unknown}
+            stats["submitted"] += len(changes)
+            stats["verified"] += verified
+            stats["document"] += document
+            stats["unknown"] += unknown
+            _save_batch(ctx, {"batch_key": batch_key, "batch": batch_id,
+                              "submitted": True, "state": state})
         except Exception as exc:
             # 预留之后的失败不能再回到「可提交」，否则同一业务键会被提交第二次。
             if reserved:
-                repository.update_batch(manager, batch_id, status="UNKNOWN",
-                                        reason=str(exc)[:500])
+                repository.update_batch(store, batch_id, status="UNKNOWN", reason=str(exc)[:500])
                 for candidate in reserved_candidates:
-                    repository.mark_candidate(manager, candidate["business_key"], "UNKNOWN",
+                    repository.mark_candidate(store, candidate["business_key"], "UNKNOWN",
                                               str(exc)[:500])
             else:
-                for candidate in todo:
-                    repository.mark_candidate(manager, candidate["business_key"],
-                                              "PREPARED_NOT_SUBMITTED", str(exc)[:500])
+                for change in changes:
+                    candidate = candidates.get(change["fnsku"])
+                    if candidate is not None:
+                        repository.mark_candidate(store, candidate["business_key"],
+                                                  "PREPARED_NOT_SUBMITTED", str(exc)[:500])
             ctx.log("fba_batch_failed", {"reason": str(exc)[:300]})
             raise
-        finally:
-            try:
-                await ctx.release(lease["id"])
-            except Exception:
-                pass
-
-    manager.register("fba.submit", submit)
+    return stats
 
 
 def _business_key(merchant, marketplace, fnsku):

@@ -1,13 +1,13 @@
 <script setup>
 import { computed, inject, onMounted, ref, watch } from "vue";
-import { stamp, taskShopId, shopRoute, routeHref } from "../api/platform";
+import { stamp, shopRoute, routeHref } from "../api/platform";
 const { state, navigate, accountOverview: overview, accountLoading: loading,
   accountError: error, loadAccounts } = inject("workbench");
-const taskCounts = computed(() => {
+const windowCounts = computed(() => {
   const counts = new Map();
-  for (const task of state.value.tasks) {
-    const id = taskShopId(task);
-    if (id) counts.set(id, (counts.get(id) || 0) + 1);
+  for (const lease of state.value.windows || []) {
+    const id = String(lease.shop_id);
+    counts.set(id, (counts.get(id) || 0) + 1);
   }
   return counts;
 });
@@ -60,13 +60,13 @@ onMounted(() => loadAccounts());
       </div>
       <div v-if="filtered.length" class="account-table-wrap">
         <table class="account-table">
-          <thead><tr><th>浏览器</th><th>类型 / 账号</th><th>有效状态</th><th>窗口状态</th><th>任务</th></tr></thead>
+          <thead><tr><th>浏览器</th><th>类型 / 账号</th><th>有效状态</th><th>窗口状态</th><th>当前租约</th></tr></thead>
           <tbody><tr v-for="shop in filtered.slice((page-1)*20,page*20)" :key="shop.id">
             <td><a :href="routeHref(shopRoute(shop.id))" @click.exact.prevent="navigate(shopRoute(shop.id))"><strong>{{ shop.name }}</strong></a><small v-if="shop.id">ID {{ shop.id }}</small></td>
             <td>{{ shop.platform }}<small>{{ shop.account || '未提供账号' }}</small></td>
             <td><span :class="['ap-badge', shop.expired === true ? 'failed' : '']">{{ shop.expired === true ? '已过期' : shop.expired === false ? '未过期' : '待核验' }}</span></td>
             <td><span :class="['ap-badge', shop.running === true ? 'running' : '']">{{ shop.running === true ? '已打开' : shop.running === false ? '已关闭' : '待核验' }}</span></td>
-            <td><a :href="routeHref(shopRoute(shop.id))" @click.exact.prevent="navigate(shopRoute(shop.id))">{{ taskCounts.get(String(shop.id)) || 0 }} 项</a></td>
+            <td><a :href="routeHref(shopRoute(shop.id))" @click.exact.prevent="navigate(shopRoute(shop.id))">{{ windowCounts.get(String(shop.id)) || 0 }} 个</a></td>
           </tr></tbody>
         </table>
       </div>

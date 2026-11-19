@@ -53,7 +53,7 @@ SUBMIT_JS = r"""(async () => {
   return JSON.stringify({status: response.status, body: text.slice(0, 500)});
 })()"""
 
-# 页面分类（codex）→ 亚马逊申请原因代码；见 feedback-manager 前端 REASON_TO_I18N_KEY / SUB_REASON。
+# 页面分类（codex）→ 亚马逊申请原因代码；见反馈页前端 REASON_TO_I18N_KEY / SUB_REASON。
 REASON_CODES = {
     "product_review": ("PRODUCT_FEEDBACK", "REFERENCES_DIFFERENT_SELLER"),
     "fba_delivery": ("DELIVERY_RELATED_FEEDBACK", "AMAZON_SHIPPING_SERVICES"),
@@ -80,32 +80,32 @@ CONTEXT_JS = r"""(async () => {
 })()"""
 
 
-async def context(ctx, shop):
+async def context(ctx):
     """当前页面所属站点（亚马逊自己的 marketplaceId，与显示语言无关）。"""
-    value = await ctx.tool("browser.evaluate", shop=shop, expression=CONTEXT_JS, await_promise=True)
+    value = await ctx.browser("evaluate", expression=CONTEXT_JS, await_promise=True)
     return _read(value, "站点信息接口")
 
 
-async def find(ctx, shop, order_id, pages=25):
+async def find(ctx, order_id, pages=25):
     """按订单号找反馈；找不到返回 None，接口异常抛出可读原因。"""
     expression = FIND_JS.replace("__ORDER__", json.dumps(order_id)).replace("__PAGES__", str(int(pages)))
-    value = await ctx.tool("browser.evaluate", shop=shop, expression=expression, await_promise=True)
+    value = await ctx.browser("evaluate", expression=expression, await_promise=True)
     data = _read(value, "反馈列表接口")
     return data or None
 
 
-async def removal(ctx, shop, feedback_id):
+async def removal(ctx, feedback_id):
     """查这条反馈的移除申请：有 caseId 说明亚马逊那边已经有结论或正在处理。"""
     expression = REMOVAL_JS.replace("__ID__", json.dumps(feedback_id))
-    value = await ctx.tool("browser.evaluate", shop=shop, expression=expression, await_promise=True)
+    value = await ctx.browser("evaluate", expression=expression, await_promise=True)
     return _read(value, "移除申请查询接口")
 
 
-async def submit(ctx, shop, feedback_id, reason=None):
+async def submit(ctx, feedback_id, reason=None):
     """按页面分类结果提交移除申请；返回接口原始状态与正文。"""
     reason_code, sub_code = REASON_CODES.get(reason or "", ("MY_REASON_IS_NOT_LISTED", "OTHER"))
     expression = (SUBMIT_JS.replace("__ID__", json.dumps(feedback_id))
                   .replace("__REASON__", json.dumps(reason_code))
                   .replace("__SUB__", json.dumps(sub_code)))
-    value = await ctx.tool("browser.evaluate", shop=shop, expression=expression, await_promise=True)
+    value = await ctx.browser("evaluate", expression=expression, await_promise=True)
     return _read(value, "移除申请提交接口")

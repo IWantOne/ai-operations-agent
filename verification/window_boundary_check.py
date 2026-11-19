@@ -50,8 +50,8 @@ def scan():
             problems.append(f"{path.relative_to(ROOT)}: 自己开页/CDP，应走 page_bridge 或 browser 工具")
         if CONNECTOR_IMPORT.search(text):
             problems.append(f"{path.relative_to(ROOT)}: 员工直接导入 connectors，绕过 resources")
-    # 摄影链路只允许在 pipeline 入口申请一次窗口。
-    video = EMPLOYEES / "video"
+    # 摄影链路只允许在 pipeline.py 申请一次窗口。
+    video = EMPLOYEES / "erp_video" / "video"
     for path in sorted(video.rglob("*.py")):
         if path.name == "pipeline.py":
             continue

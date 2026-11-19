@@ -17,6 +17,13 @@ def build_client(manager):
     return EffisellerClient(settings["base_url"], settings["app_id"], settings["app_secret"], timeout)
 
 
+def client_for(services):
+    """按 ctx.services 的只读入口构造同样的客户端；供框架员工使用。"""
+    settings = services.integrations.read("effiseller")
+    timeout = services.timing.read()["erp_timeout_seconds"]
+    return EffisellerClient(settings["base_url"], settings["app_id"], settings["app_secret"], timeout)
+
+
 async def probe(manager):
     """配置页“测试连接”用：只读店铺列表，返回可访问店铺数量与类型。"""
     result = await asyncio.to_thread(build_client(manager).stores)

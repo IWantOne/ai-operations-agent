@@ -280,3 +280,24 @@ def test_T22_employee_no_framework_tables():
             if re.search(rf"\b{table}\b", text):
                 hits.append(f"{path.relative_to(ROOT)}: {table}")
     assert not hits, "员工代码引用框架表：\n" + "\n".join(hits)
+
+
+def test_T23_counts_and_attention(q, clock):
+    q.notify("emp", "ok", sid="A", payload={})
+    [done] = q.claim(5, shop)
+    q.finish(done.run_id, Succeeded())
+    q.notify("emp", "bad", sid="B", payload={})
+    [failed] = q.claim(5, shop)
+    q.finish(failed.run_id, Failed("x"))
+    q.notify("emp", "review", sid="C", payload={})
+    [review] = q.claim(5, shop)
+    q.finish(review.run_id, NeedsReview("y"))
+    q.notify("emp", "waiting", sid="D", payload={})
+    q.notify("other", "waiting", sid="E", payload={})
+    snap = q.snapshot()
+    assert snap["counts"]["emp"] == {"QUEUED": 1, "RUNNING": 0, "SUCCEEDED_TODAY": 1,
+                                     "FAILED": 1, "NEEDS_REVIEW": 1}
+    assert [row["business_key"] for row in snap["attention"]] == ["review", "bad"]
+    assert all(row["updated_at"] and row["last_result"] for row in snap["attention"])
+    clock.t += 86400
+    assert q.snapshot("emp")["counts"]["emp"]["SUCCEEDED_TODAY"] == 0

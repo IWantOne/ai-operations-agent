@@ -483,3 +483,18 @@ def test_R99_static():
         assert not re.search(r"except[^\n]*:\s*\n\s*(pass|\.\.\.)\s*$", src, re.M), f"{name} 吞异常"
         assert not re.search(r"from\s+\.\.(queueing|workqueue|resources|executions|employees)\b", src), \
             f"{name} 不许依赖旧执行引擎或员工"
+
+
+def test_application_services_expose_timing_and_integrations():
+    from agent_platform.application import Application
+    from agent_platform.database import Store
+    from agent_platform.settings.integrations import IntegrationSettings
+    from agent_platform.settings.timing import TimingSettings
+
+    store = Store(":memory:")
+    try:
+        app = Application(store, SimpleNamespace(browser=None, stores={}))
+        assert isinstance(app.services.timing, TimingSettings)
+        assert isinstance(app.services.integrations, IntegrationSettings)
+    finally:
+        store.close()
