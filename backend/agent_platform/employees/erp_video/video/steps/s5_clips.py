@@ -10,8 +10,8 @@
 import asyncio
 import json
 import sys
-import time
 
+from .....framework.results import Transient
 from .. import artifacts, ledger, rules
 from .s4_submit import DIRECT, SCRIPTS
 
@@ -97,13 +97,27 @@ async def run(ctx, task):
     debug_port = await ctx.debug_port()
     folder = artifacts.task_dir(task["task_id"])
     ledger.ensure(store)
-    wait = ctx.services.timing.read()["video_generation_wait_seconds"]
-    deadline = time.monotonic() + wait
+    timing = ctx.services.timing.read()
+    wait = timing["video_generation_wait_seconds"]
+    reserve = timing["detail_timeout_reserve_seconds"]
+    loop = asyncio.get_running_loop()
+    end = loop.time() + wait
+    if ctx.deadline is not None:
+        # 长等待按明细截止点切段：到点前回队尾，下一轮沿用同一个 conversationId。
+        end = min(end, ctx.deadline - reserve)
+    if end <= loop.time():
+        raise Transient("等待生成超时：本轮剩余时间不足，回队尾继续")
     nudged = set()
     receipt = {}
+    state = ""
 
     while True:
-        receipt = await _script(ctx, task["task_id"], folder, "poll", shop, conversation, "direct-poll.json", debug_port=debug_port)
+        timeout = max(60, min(600, int(end - loop.time()) + 30))
+        try:
+            receipt = await _script(ctx, task["task_id"], folder, "poll", shop, conversation,
+                                    "direct-poll.json", debug_port=debug_port, timeout=timeout)
+        except TimeoutError as exc:
+            raise Transient(f"轮询脚本超时：{exc}") from exc
         if receipt is None:
             return {"ok": False, "reason": "轮询没有回执，不能确认平台状态"}
         state = str(receipt.get("state") or "")
@@ -115,16 +129,18 @@ async def run(ctx, task):
             return {"ok": False, "reason": "平台要求定向修复：" + (_failures(receipt) or "未说明哪一镜")}
         if state == "AWAITING_ANSWER":
             return {"ok": False, "reason": "平台停下来提问，需人工答复后才继续：" + (_questions(receipt) or "未提供问题原文")}
-        if state in {"NO_CONVERSATION", "UNRESOLVED", "FAILED"}:
+        if state in {"NO_CONVERSATION", "FAILED"}:
             detail = str(receipt.get("reason") or receipt.get("error") or "")
             return {"ok": False, "reason": f"平台状态无法确认：{state} {detail}".strip()}
         if state == "COMPLETE" and missing:
             return {"ok": False, "reason": f"平台标记完成但缺第 {missing} 镜，需核对工程快照"}
-        if time.monotonic() >= deadline:
-            return {"ok": False, "reason": f"等待生成超时：{state}，仍缺第 {missing} 镜"}
+        if state not in {"IN_PROGRESS", "NOT_READY", "NEEDS_CONTINUATION", "COMPLETE"}:
+            return {"ok": False, "reason": f"平台返回未知状态：{state}"}
         if state == "NEEDS_CONTINUATION" and tuple(missing) not in nudged:
             nudged.add(tuple(missing))
             await _nudge(ctx, task["task_id"], folder, shop, conversation, missing, debug_port)
+        if loop.time() >= end:
+            raise Transient(f"等待生成超时：{state or '未就绪'}，仍缺第 {missing} 镜")
         await asyncio.sleep(POLL_SECONDS)
 
     local = ledger.missing(store, task["task_id"], ledger.CLIP, rules.SCENES)

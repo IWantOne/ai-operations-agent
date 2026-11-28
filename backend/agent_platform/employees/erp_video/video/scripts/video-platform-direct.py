@@ -33,7 +33,9 @@ PROBE = (
     "entityId: (document.querySelector('meta[name=\"entityId\"]') || {}).content || ''"
     "}))()"
 )
-PAGE_SETTLE_SECONDS = 8
+PAGE_SETTLE_SECONDS = 5
+# 后台打开 Creative Studio 会话要 1–2 分钟才能加载完；等页面就绪，不把“还在加载”当成失败。
+PAGE_LOAD_SECONDS = 180
 # 会话列表：只读每个会话的 id 与标题，提交后页面被换掉时用它把会话认回来。
 LIST_CONVERSATIONS = (
     "(() => {"
@@ -108,11 +110,11 @@ def probe_page(config, target_id):
 
 
 def open_agent_page(config, api, conversation_id, target_id):
-    """把店铺窗口带到会话页，并解出可用的 target。
+    """把店铺窗口带到会话页，并等到页面真的加载出 entityId。
 
     新开的窗口停在 about:blank，上面既没有会话状态也没有账号 meta，直接上传只会失败；
-    所以先让它自己走一次 visit 把页面打开，再解析 target。工作室是单页应用，加载要几秒，
-    所以身份读不到时再等几轮，不把"还没画完"当成"账号不对"。
+    所以先让它自己走一次 visit 把页面打开，再解析 target。工作室是单页应用，加载要几秒到
+    两分钟，所以按截止时间一直等，不把“还没画完”当成“账号不对”。
     """
     route = AGENT_ROUTE
     if conversation_id:
@@ -120,19 +122,18 @@ def open_agent_page(config, api, conversation_id, target_id):
 
         route += "?conversationId=" + quote(str(conversation_id), safe="")
     cli(config, ["page", "visit", "--store-id", config["storeId"], "--url", route])
-    time.sleep(PAGE_SETTLE_SECONDS)
+    deadline = time.monotonic() + PAGE_LOAD_SECONDS
     page, detail = {}, ""
-    target = ""
-    for _ in range(3):
+    target = target_id
+    while time.monotonic() < deadline:
+        # 窗口可能被换过：每轮都重新解析 target，绑定里的旧 target 只作兜底。
         try:
-            target = api.resolve_target(config)
+            target = api.resolve_target(config) or target
         except Exception as unresolved:  # noqa: BLE001
             detail = str(unresolved)
-            time.sleep(PAGE_SETTLE_SECONDS)
-            continue
         page, detail = probe_page(config, target)
         if page.get("entityId") and "/creative-studio" in str(page.get("url") or ""):
-            break
+            return target, page, detail
         time.sleep(PAGE_SETTLE_SECONDS)
     if not target:
         target = target_id
@@ -237,6 +238,7 @@ def await_operation(api, config, operation, output, timeout, receipt=None):
     deadline = time.time() + timeout
     while receipt.get("state") == "RUNNING" and time.time() < deadline:
         if receipt.get("conversationId"):
+            # 会话号就是提交结果；首轮仍在跑由 s5 继续等，不在这里阻塞。
             return receipt
         time.sleep(2)
         polled = reconcile(api, config, operation, output)
@@ -284,41 +286,136 @@ def exec_page(config, target_id, script):
     return parsed if isinstance(parsed, list) else []
 
 
-def recover_conversation(config, asin, attempts=3):
-    """提交被接受、页面却换掉时，回会话列表把这一条认回来。
+def first_human_text(receipt):
+    for message in receipt.get("messages") or []:
+        if str(message.get("type") or "") not in ("human", "user"):
+            continue
+        parts = message.get("text") or []
+        if isinstance(parts, str):
+            return parts
+        return "\n".join(part for part in parts if isinstance(part, str))
+    return ""
 
-    开会话的请求已经 accepted，说明平台那边有这一轮；只是页面丢了，没把
-    conversationId 带回来。在这里重开会话页、读一次会话列表：
 
-    - 列表里唯一一条，或者唯一一条摘要里带着本任务的 ASIN —— 认它；
-    - 多条候选 —— 不认，返回空，上层继续按“结果未知”处理，绝不把别人的会话当成我们的。
+def round_token(task_id, operation):
+    return f"{task_id}-{operation}"
 
-    返回 (conversationId, 依据)。
-    """
-    evidence = ""
-    for _ in range(attempts):
+
+def matches_submission(receipt, asin, token, asset_ids):
+    """首条消息必须是本 ASIN 的那一轮，并且带 round token 或本任务的 frame assetId。"""
+    text = first_human_text(receipt)
+    if not asin or not text.startswith(f"Product: {asin} |"):
+        return False
+    if token and token in text:
+        return True
+    return bool(asset_ids) and all(str(asset) in text for asset in asset_ids)
+
+
+def read_conversation(config, api, conversation_id):
+    candidate = {**config, "conversationId": conversation_id}
+    return api.execute(
+        candidate,
+        {"action": "read-conversation", "conversationId": conversation_id,
+         "readAnyConversation": True},
+        None,
+    )
+
+
+def discover_conversation(config, api, target, asin, token, asset_ids, limit=20):
+    """只读列出会话，再按首条消息逐条核对；读不到就回队尾，不猜“没有”。"""
+    items = exec_page(config, target, LIST_CONVERSATIONS)
+    if not isinstance(items, list) or not items:
+        return {"state": "UNREADABLE", "reason": "LIST_EMPTY", "items": []}
+    if len(items) > limit:
+        return {"state": "UNREADABLE", "reason": f"LIST_TOO_LARGE:{len(items)}",
+                "items": items[:limit]}
+    matches = []
+    for item in items:
+        conversation_id = str(item.get("id") or "")
+        if not conversation_id:
+            continue
         try:
-            cli(config, ["page", "visit", "--store-id", config["storeId"], "--url", AGENT_ROUTE])
-        except subprocess.TimeoutExpired:
-            time.sleep(PAGE_SETTLE_SECONDS)
+            receipt = read_conversation(config, api, conversation_id)
+        except Exception as exc:  # noqa: BLE001
+            return {"state": "UNREADABLE",
+                    "reason": f"READ_FAILED:{conversation_id}:{type(exc).__name__}: {exc}",
+                    "items": items[:limit]}
+        if matches_submission(receipt, asin, token, asset_ids):
+            matches.append({"id": conversation_id, "text": str(item.get("text") or "")})
+    if matches:
+        return {"state": "FOUND", "matches": matches, "items": items}
+    return {"state": "NONE", "items": items}
+
+
+def mark_unpersisted(api_start, operation, evidence):
+    """平台确认没有这条会话：把同 round 的 UNKNOWN intent 标成未落库，附上列表快照。"""
+    path = api_start / (operation + ".intent.json")
+    if not path.is_file():
+        return
+    try:
+        intent = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if intent.get("state") in {"COMPLETE", "FAILED_NOT_PERSISTED"}:
+        return
+    history = intent.get("reconciliationHistory")
+    history = history if isinstance(history, list) else []
+    history.append({"from": intent.get("state"), "at": time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "evidence": evidence})
+    intent["state"] = "FAILED_NOT_PERSISTED"
+    intent["reconciliationEvidence"] = evidence
+    intent["reconciliationHistory"] = history[-10:]
+    write_json(path, intent)
+
+
+def previous_frames(api_start, operation):
+    """上一轮 intent 里已经上传过的九张首帧：assetId 还在就复用，不重传。"""
+    path = api_start / (operation + ".intent.json")
+    if not path.is_file():
+        return []
+    try:
+        intent = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    frames = ((intent.get("request") or {}).get("frames")) or []
+    found = []
+    for item in frames:
+        if not isinstance(item, dict):
             continue
-        time.sleep(PAGE_SETTLE_SECONDS)
-        items = exec_page(config, "", LIST_CONVERSATIONS)
-        if not items:
-            time.sleep(3)
-            continue
-        if asin:
-            matches = [item for item in items if asin.lower() in str(item.get("text") or "").lower()]
-            if len(matches) == 1:
-                return str(matches[0].get("id") or ""), "LIST_ASIN_MATCH"
-        if len(items) == 1:
-            return str(items[0].get("id") or ""), "LIST_ONLY_ENTRY"
-        return "", "LIST_AMBIGUOUS:" + str(len(items))
-    return "", evidence or "LIST_UNREADABLE"
+        scene = str(item.get("scene") or "")
+        asset = str(item.get("assetId") or "")
+        digest = str(item.get("sha256") or "")
+        if scene and asset and len(digest) == 64:
+            found.append({"scene": scene, "sha256": digest, "assetId": asset})
+    return found if len(found) == 9 else []
+
+
+def poll_page(config, api, conversation):
+    """poll 复用当前 target，不导航、不重载正在生成的会话页。"""
+    target = str(config.get("targetId") or "")
+    if target:
+        deadline = time.monotonic() + PAGE_LOAD_SECONDS
+        while time.monotonic() < deadline:
+            page, _ = probe_page(config, target)
+            url = str(page.get("url") or "")
+            expected = str(config.get("expectedEntityId") or "")
+            if (page.get("entityId") and (not expected or page.get("entityId") == expected)
+                    and url.startswith(AGENT_ROUTE)):
+                return {**config, "targetId": target}
+            if url and not url.startswith(AGENT_ROUTE) and "advertising.amazon.com" not in url:
+                break
+            if url.startswith(AGENT_ROUTE):
+                time.sleep(PAGE_SETTLE_SECONDS)
+                continue
+            break
+    target, page, detail = open_agent_page(config, api, conversation, target)
+    if not target:
+        raise RuntimeError("TARGET_UNRESOLVED " + detail)
+    return {**config, "targetId": target}
 
 
 def submit(args, api, config, outcome):
-    """新会话：上传九张已核验的首帧，再把这一轮的话发出去。
+    """新会话：复用/上传九张已核验的首帧，再把这一轮的话发出去。
 
     这个方法只负责开新会话。会话已经有的续做走 resume——那边的页面脚本一进来就要求
     绑定里没有会话 id，拿着旧会话调这里，第一步的上传就会被拒。
@@ -337,11 +434,15 @@ def submit(args, api, config, outcome):
     if recorded and recorded != entity_id:
         # 账号换了就不能在这上面提交：产物会落到另一个 entity 的库里。
         raise RuntimeError("CREATIVE_ACCOUNT_MISMATCH")
+    operation = args.operation_id
+    token = round_token(args.task_id, operation)
+    asin_match = re.search(r"\bB0[A-Z0-9]{8}\b", args.message_text or "")
+    asin = asin_match.group(0) if asin_match else ""
     config = {
         **config,
         "expectedEntityId": entity_id,
         "targetId": target,
-        "approvedFrames": approved,
+        "roundToken": token,
     }
     outcome["entityId"] = entity_id
     outcome["targetId"] = target
@@ -362,24 +463,27 @@ def submit(args, api, config, outcome):
     )
 
     # 后端重启过、店铺窗口还开着：上一次开会话可能已经发出去了，页面自己记着结论。
-    # 认回来就直接接着盯工程，既不再传九张首帧，也不再开第二个会话。
+    # 等到 COMPLETE 再认，没等到就回读会话确认首条消息，绝不再开第二个会话。
     conversation_receipt = await_operation(
         api,
         config,
-        args.operation_id,
-        api_start / (args.operation_id + ".receipt.json"),
+        operation,
+        api_start / (operation + ".receipt.json"),
         SEND_SECONDS,
     )
     recovered_result = conversation_receipt.get("result") or {}
     recovered = str(
         conversation_receipt.get("conversationId") or recovered_result.get("conversationId") or ""
     )
+    frame_ids = [item["assetId"] for item in previous_frames(api_start, operation)]
     if recovered:
         outcome["conversationId"] = recovered
         outcome["projectId"] = str(
             recovered_result.get("projectId") or conversation_receipt.get("projectId") or ""
         )
+        # 会话号已拿到就是已提交；首条消息/工程快照由 s5 只读等。
         outcome["state"] = "SUBMITTED"
+        outcome["confirmed"] = True
         outcome["recovered"] = True
         write_json(
             api_start / "binding.json",
@@ -388,22 +492,58 @@ def submit(args, api, config, outcome):
         )
         return outcome
 
-    # 会话这一路如果留着没有结论的意图，就到此为止：说不清上一轮到底开没开成，再开一次
-    # 就是第二份工程。首帧的意图不在这里判——页面自己会在上传时挡，重开页面时也允许
-    # 按原 operationId 再传一次。
+    # 本地留着没有结论的会话意图：先去平台只读对账，不再用本地文件一票否决。
     complete, unresolved = scanned_api_start(api_start)
     stale = [name for name in unresolved if not name.startswith("frame-")]
     if stale:
-        raise RuntimeError("CREATIVE_PREVIOUS_SUBMISSION_UNRESOLVED:" + ",".join(stale[:3]))
+        discovery = discover_conversation(config, api, target, asin, token, frame_ids)
+        outcome["discovery"] = discovery
+        if discovery["state"] == "FOUND":
+            chosen = discovery["matches"][0]
+            outcome["conversationId"] = chosen["id"]
+            outcome["state"] = "SUBMITTED"
+            outcome["confirmed"] = True
+            outcome["recovery"] = f"LIST_MATCH:{len(discovery['matches'])}"
+            write_json(
+                api_start / "binding.json",
+                {k: v for k, v in read_binding(api_start).items() if k != "approvedFrames"}
+                | {"conversationId": chosen["id"], "projectId": ""},
+            )
+            return outcome
+        if discovery["state"] == "NONE":
+            evidence = {
+                "state": "NONE",
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "items": [
+                    {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")[:200]}
+                    for item in discovery.get("items") or []
+                ],
+            }
+            for name in stale:
+                mark_unpersisted(api_start, name, evidence)
+        else:
+            outcome["state"] = "RETRY"
+            outcome["reason"] = "CREATIVE_CONVERSATION_LIST_UNREADABLE:" + str(
+                discovery.get("reason") or "")
+            return outcome
 
     # 已经传上去的镜不用再传：页面还开着的时候，它自己就记着每一镜的 asset id。
     known = {}
     for item in approved:
-        operation = "frame-" + item["scene"]
-        current = reconcile(api, config, operation, api_start / (operation + ".receipt.json"))
+        frame_operation = "frame-" + item["scene"]
+        current = reconcile(api, config, frame_operation,
+                            api_start / (frame_operation + ".receipt.json"))
         asset = str((current.get("result") or {}).get("assetId") or "")
         if current.get("state") == "COMPLETE" and asset:
             known[item["scene"]] = asset
+    reused = previous_frames(api_start, operation)
+    if not known and reused:
+        # 页面被换过、内存里的首帧缓冲没了，但平台资产还在：按 assetId 认回，不重传。
+        adopted = api.execute(config, {"action": "adopt-frames", "frames": reused}, None)
+        if adopted.get("state") != "ADOPTED":
+            raise RuntimeError("CREATIVE_FRAMES_NOT_ADOPTED")
+        known = {item["scene"]: item["assetId"] for item in reused}
+        outcome["reused"] = True
     pending = [item for item in approved if item["scene"] not in known]
     if pending:
         if known:
@@ -432,7 +572,7 @@ def submit(args, api, config, outcome):
                 }
             )
             continue
-        operation = "frame-" + scene
+        frame_operation = "frame-" + scene
         receipt = settled_start(
             config,
             api,
@@ -440,9 +580,9 @@ def submit(args, api, config, outcome):
                 "action": "upload-frame",
                 "scene": scene,
                 "sha256": item["sha256"],
-                "operationId": operation,
+                "operationId": frame_operation,
             },
-            api_start / (operation + ".receipt.json"),
+            api_start / (frame_operation + ".receipt.json"),
             UPLOAD_SECONDS,
         )
         asset_id = str((receipt.get("result") or {}).get("assetId") or receipt.get("assetId") or "")
@@ -455,6 +595,7 @@ def submit(args, api, config, outcome):
             {"scene": scene, "sha256": item["sha256"], "assetId": asset_id, "frameStatus": "PASS"}
         )
     outcome["uploaded"] = uploaded
+    frame_ids = [item["assetId"] for item in uploaded]
 
     evidence = (
         "服务器自己核对了 api-start："
@@ -465,12 +606,10 @@ def submit(args, api, config, outcome):
         )
         + "绑定里没有会话 id，本轮只做九张首帧的上传与一次新会话。"
     )
-    operation = args.operation_id
-    asin_match = re.search(r"\bB0[A-Z0-9]{8}\b", args.message_text or "")
-    asin = asin_match.group(0) if asin_match else ""
     # 九张首帧上传是两百多次 CLI 往返，页面可能在中途重载；开会话前重新确认页面就绪，
-    # 否则页面脚本会拿不到自己的会话状态（SESSION_STATE_LOST）。
-    api.execute(config, {"action": "await-ready", "navigate": True}, None)
+    # 否则页面脚本会拿不到自己的会话状态（SESSION_STATE_LOST）。复用资产时不能导航，
+    # 否则刚认回的 frame 缓冲会被重载清掉。
+    api.execute(config, {"action": "await-ready", "navigate": not outcome.get("reused")}, None)
     try:
         receipt = settled_start(
             config,
@@ -482,41 +621,46 @@ def submit(args, api, config, outcome):
                 "noSubmissionVerified": True,
                 "noSubmissionEvidence": evidence,
                 "frames": uploaded,
+                "roundToken": token,
             },
             api_start / (operation + ".receipt.json"),
             SEND_SECONDS,
         )
     except Exception:
         # 开会话的请求已经发出去了，页面却被换掉（会话页没了、target 失效）。
-        # 先回列表把这一条认回来，认不到才把异常往上抛。
-        recovered, how = recover_conversation(config, asin)
-        outcome["recovery"] = how
-        if not recovered:
-            raise
-        outcome["conversationId"] = recovered
-        outcome["state"] = "SUBMITTED"
-        outcome["recovered"] = True
-        write_json(
-            api_start / "binding.json",
-            {k: v for k, v in read_binding(api_start).items() if k != "approvedFrames"}
-            | {"conversationId": recovered, "projectId": outcome.get("projectId", "")},
-        )
+        # 先回列表按首条消息认回来；确认平台没有才回队尾重提，绝不猜。
+        discovery = discover_conversation(config, api, target, asin, token, frame_ids)
+        outcome["discovery"] = discovery
+        if discovery["state"] == "FOUND":
+            chosen = discovery["matches"][0]
+            outcome["conversationId"] = chosen["id"]
+            outcome["state"] = "SUBMITTED"
+            outcome["confirmed"] = True
+            outcome["recovery"] = f"LIST_MATCH:{len(discovery['matches'])}"
+            write_json(
+                api_start / "binding.json",
+                {k: v for k, v in read_binding(api_start).items() if k != "approvedFrames"}
+                | {"conversationId": chosen["id"], "projectId": ""},
+            )
+            return outcome
+        if discovery["state"] == "NONE":
+            mark_unpersisted(api_start, operation, {
+                "state": "NONE",
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "items": [
+                    {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")[:200]}
+                    for item in discovery.get("items") or []
+                ],
+            })
+        outcome["state"] = "RETRY"
+        outcome["reason"] = "提交中断，等待窗口恢复后重提"
         return outcome
     result = receipt.get("result") or {}
     outcome["conversationId"] = str(
         receipt.get("conversationId") or result.get("conversationId") or ""
     )
-    if not outcome["conversationId"] and receipt.get("acceptedAt"):
-        # 平台接了这次提交，但回执里没有会话 id：多半是页面在提交后被换掉。
-        # 回列表认一次；只认唯一的一条，认不到就继续按“结果未知”上报。
-        recovered, how = recover_conversation(config, asin)
-        outcome["recovery"] = how
-        if recovered:
-            outcome["conversationId"] = recovered
     outcome["projectId"] = str(result.get("projectId") or "")
-    outcome["confirmed"] = receipt.get("state") == "COMPLETE"
-    # 会话 id 回来了就说明这一轮已经发出去。回复流什么时候讲完是平台的事：后面盯的是
-    # 页面上的工程快照，不是那段话。所以这里按"已提交"记，不按"未确认"记。
+    outcome["confirmed"] = bool(outcome["conversationId"])
     outcome["state"] = "SUBMITTED" if outcome["conversationId"] else "SUBMIT_UNRESOLVED"
     # 会话 id 立刻写回绑定：后端重启后靠它续上同一个工程，不必再问一次平台。
     if outcome["conversationId"]:
@@ -624,7 +768,8 @@ def generation_observation(receipt, scenes):
         if message.get("type") != "ai" or metadata.get("stopReason"):
             current.append(message)
     if not current:
-        return {"state": "UNRESOLVED", "failures": []}
+        # 页面/工程还没加载完时没有可判定的轮次：这是“未就绪”，不是失败。
+        return {"state": "NOT_READY", "failures": []}
     last = current[-1]
     finished = (
         last.get("type") == "ai" and (last.get("metadata") or {}).get("stopReason") == "end_turn"
@@ -714,19 +859,29 @@ def api_config(config):
 
 
 def poll(args, api, config, outcome):
-    """只读快照。不调用会话接口，不产生任何提交，也不改平台上的东西。"""
+    """只读快照。复用当前 target，不导航、不产生任何提交，也不改平台上的东西。"""
     conversation = str(config.get("conversationId") or "").strip()
     if not conversation:
         outcome["state"] = "NO_CONVERSATION"
         return outcome
     project_id = str(config.get("projectId") or "").strip()
-    config = session_page(config, api)
+    config = poll_page(config, api, conversation)
     outcome["targetId"] = config["targetId"]
-    receipt = api.execute(
-        api_config(config),
-        {"action": "read-conversation", "conversationId": conversation},
-        None,
-    )
+    try:
+        receipt = api.execute(
+            api_config(config),
+            {"action": "read-conversation", "conversationId": conversation,
+             "readAnyConversation": True},
+            None,
+        )
+    except RuntimeError as failure:
+        detail = str(failure)
+        if "CONVERSATION_MISMATCH" in detail or "PROJECT_MISMATCH" in detail:
+            raise
+        # 页面/SDK 还没加载完：这是“未就绪”，不是失败，下一轮继续读。
+        outcome["state"] = "NOT_READY"
+        outcome["reason"] = detail[:300]
+        return outcome
     project = receipt.get("project") or {}
     actual = str((project.get("metadata") or {}).get("project_id") or "")
     if project_id and actual and actual != project_id:
@@ -847,7 +1002,8 @@ def fetch(args, api, config, outcome):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--action", required=True, choices=["submit", "resume", "poll", "fetch"])
+    parser.add_argument("--action", required=True,
+                        choices=["submit", "resume", "poll", "fetch"])
     parser.add_argument("--task-id", required=True)
     parser.add_argument("--store-id", required=True)
     parser.add_argument("--debug-port", required=True, type=int)

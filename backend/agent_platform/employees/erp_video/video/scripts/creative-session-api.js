@@ -1,9 +1,12 @@
 async function creativeSessionApi(input) {
   const current = new URL(location.href);
-  if (
-    current.origin !== 'https://advertising.amazon.com' ||
-    current.searchParams.get('conversationId') !== input.conversationId
-  ) {
+  if (current.origin !== 'https://advertising.amazon.com') {
+    throw new Error('CREATIVE_CONVERSATION_MISMATCH');
+  }
+  // 只读核对（readAnyConversation）按 conversationId 直接取会话，不要求页面地址正好停在它上面；
+  // 这样盯进度不会为了换 URL 去重载正在生成的页面。fetchConversation 返回的 id 仍会校验。
+  if (!input.readAnyConversation
+      && current.searchParams.get('conversationId') !== input.conversationId) {
     throw new Error('CREATIVE_CONVERSATION_MISMATCH');
   }
   const meta = (name) => document.querySelector(`meta[name="${name}"]`)?.content;

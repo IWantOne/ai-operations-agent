@@ -17,6 +17,7 @@ START_ACTIONS = {
     "await-ready",
     "navigate",
     "stage-frame",
+    "adopt-frames",
     "frame-status",
     "upload-frame",
     "start-conversation",
@@ -226,6 +227,9 @@ def execute(config, request, output):
         # duplication worth stopping. Other rounds are distinct work and must proceed.
         scope = None if request["action"] == "start-conversation" else operation_id
         others = unresolved(output, journal.name, scope)
+        if request["action"] == "start-conversation":
+            # 首帧上传意图不会产生第二份工程；开会话只看会话轮的未了结意图。
+            others = [name for name in others if not name.startswith("frame-")]
         if request["action"] != "status-query" and (
             others or (previous is not None and not replay and not reconcilable(previous))
         ):
@@ -285,14 +289,32 @@ def execute(config, request, output):
     if isinstance(response, dict) and response.get("adapterError"):
         raise RuntimeError("CREATIVE_API_FAILED: " + response["adapterError"])
     if output is not None:
-        temporary = output.with_suffix(".tmp")
-        temporary.write_text(json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(output)
+        # 回执追加式：结论变化时先落一份带时间戳的快照，再更新 latest 指针；历史不被覆盖。
+        try:
+            previous = json.loads(output.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = None
+        if previous != response:
+            snapshot = output.with_name(f"{output.stem}.{time.time_ns()}{output.suffix}")
+            snapshot.write_text(json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary = output.with_suffix(".tmp")
+            temporary.write_text(json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(output)
         if operation_id:
             journal = output.parent / (operation_id + ".intent.json")
             if journal.exists():
                 receipt = json.loads(journal.read_text(encoding="utf-8"))
-                receipt["state"] = response.get("state", "UNKNOWN")
+                history = receipt.get("history")
+                history = history if isinstance(history, list) else []
+                state = response.get("state", "UNKNOWN")
+                if receipt.get("state") != state or receipt.get("lastReceipt") != str(output):
+                    history.append({
+                        "state": receipt.get("state"),
+                        "lastReceipt": receipt.get("lastReceipt"),
+                        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    })
+                receipt["history"] = history[-20:]
+                receipt["state"] = state
                 receipt["lastReceipt"] = str(output)
                 temporary = journal.with_suffix(".tmp")
                 temporary.write_text(

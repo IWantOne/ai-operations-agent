@@ -23,6 +23,7 @@ async function creativeStartApi(input) {
     'await-ready',
     'frame-status',
     'stage-frame',
+    'adopt-frames',
     'upload-frame',
     'start-poll',
   ];
@@ -177,6 +178,35 @@ async function creativeStartApi(input) {
     bitmap.close();
     if (!dimensions.width || !dimensions.height) throw new Error('CREATIVE_IMAGE_DECODE_FAILED');
     return dimensions;
+  }
+  if (input.action === 'adopt-frames') {
+    // 上一轮已经上传过的九张首帧：页面被换过后内存缓冲没了，但平台资产还在。
+    // 按 assetId 校验并登记回本页状态，后续 start-conversation 直接引用，不重传字节。
+    const frames = input.frames;
+    if (!Array.isArray(frames) || frames.length !== 9)
+      throw new Error('CREATIVE_NINE_APPROVED_FRAMES_REQUIRED');
+    const seen = new Set();
+    for (const item of frames) {
+      if (!item || !/^scene0[1-9]$/.test(item.scene) || seen.has(item.scene))
+        throw new Error('CREATIVE_FRAME_ORDER_OR_QUALITY_INVALID');
+      if (!/^[a-f0-9]{64}$/.test(item.sha256 || '') || !item.assetId)
+        throw new Error('CREATIVE_FRAME_IDENTITY_INVALID');
+      const assets = await client.listUploadedAndCollectedAssets([item.assetId], entityId, false);
+      const asset = assets.find((entry) => entry.assetId === item.assetId);
+      if (!asset || !['READY_TO_READ', 'READY_TO_QUERY'].includes(asset.status) || !asset.url)
+        throw new Error(`CREATIVE_ADOPTED_FRAME_NOT_READY:${item.scene}`);
+      state.frames.set(item.scene, {
+        sha256: item.sha256,
+        assetId: item.assetId,
+        chunks: [],
+        size: 0,
+      });
+      seen.add(item.scene);
+    }
+    return JSON.stringify({
+      state: 'ADOPTED',
+      frames: frames.map((item) => ({ scene: item.scene, assetId: item.assetId })),
+    });
   }
   if (input.action === 'upload-frame') {
     if (existing) {

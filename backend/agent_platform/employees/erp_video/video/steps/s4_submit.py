@@ -8,10 +8,15 @@ import json
 import sys
 from pathlib import Path
 
+from .....framework.results import Transient
 from .. import artifacts, ledger, rules
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 DIRECT = SCRIPTS / "video-platform-direct.py"
+
+
+def round_token(task):
+    return f"{task['task_id']}-round1"
 
 
 def _seconds(scene):
@@ -43,6 +48,7 @@ def round1(story, task):
         text += f"Camera: {str(scene['camera']).rstrip('.')}\n"
         text += f"End state: {scene['end']}\n"
         text += f"Preserve: {scene.get('preserve') or 'the exact product structure, colour and quantity shown in the attached frame.'}"
+    text += f"\n\nRound token: {round_token(task)}"
     return text
 
 
@@ -66,10 +72,15 @@ async def run(ctx, task):
     known = _binding(folder)
     conversation = str(task.get("conversationId") or known.get("conversationId") or "")
     if conversation:
-        # 上次提交已经拿到会话：只续盯，不再上传九张首帧，也不开第二个会话。
-        return {"ok": True, "task": {
-            "conversationId": conversation,
-            "projectId": str(task.get("projectId") or known.get("projectId") or "")}}
+        # 上次提交已经拿到会话：会话号就是提交结果，直接落确认点，不再上传九张首帧，也不开第二个会话。
+        task = {**task, "conversationId": conversation,
+                "projectId": str(task.get("projectId") or known.get("projectId") or "")}
+        ctx.save_progress({**ctx.progress, "task": task})
+        if not ctx.submitted:
+            ctx.mark_submitted()
+        ctx.mark_confirmed()
+        return {"ok": True, "task": {"conversationId": conversation,
+                                     "projectId": task["projectId"]}}
     todo = ledger.missing(store, task["task_id"], ledger.FRAME, rules.SCENES)
     if todo:
         return {"ok": False, "reason": f"首帧未齐：缺第 {todo} 镜"}
@@ -87,7 +98,6 @@ async def run(ctx, task):
     message_file = folder / "message.txt"
     message_file.write_text(round1(story, task), encoding="utf-8")
     result_file = folder / "direct-submit.json"
-    ctx.mark_submitted()
     await ctx.script([sys.executable, str(DIRECT), "--action", "submit",
                       "--task-id", str(task["task_id"]), "--store-id", shop,
                       "--debug-port", str(debug_port), "--api-start", str(folder / "api-start"),
@@ -97,9 +107,19 @@ async def run(ctx, task):
     if not result_file.is_file():
         return {"ok": False, "reason": "提交没有回执，按结果未知处理"}
     receipt = json.loads(result_file.read_text(encoding="utf-8"))
-    conversation = str(receipt.get("conversationId") or receipt.get("projectId") or "")
+    state = str(receipt.get("state") or "")
+    if state == "RETRY":
+        raise Transient(f"提交等待窗口恢复：{receipt.get('reason') or ''}")
+    conversation = str(receipt.get("conversationId") or "")
     if not conversation:
-        detail = str(receipt.get("reason") or receipt.get("state") or "结果未知")[:400]
+        detail = str(receipt.get("reason") or state or "结果未知")[:400]
         return {"ok": False, "reason": f"提交未取得会话：{detail}"}
+    task = {**task, "conversationId": conversation,
+            "projectId": str(receipt.get("projectId") or "")}
+    # 会话号已拿到：按框架语义记为已提交且已确认，s5 负责继续等视频。
+    ctx.save_progress({**ctx.progress, "task": task})
+    if not ctx.submitted:
+        ctx.mark_submitted()
+    ctx.mark_confirmed()
     return {"ok": True, "task": {"conversationId": conversation,
-                                 "projectId": str(receipt.get("projectId") or "")}}
+                                 "projectId": task["projectId"]}}
