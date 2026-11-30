@@ -12,6 +12,8 @@ import urllib.error
 from ..connectors.cdp import (CDPNetworkError, CDPPortUnavailable, CDPSessionUnavailable,
                               CDPTimeout)
 from ..connectors.errors import NoRunningWindow
+from ..connectors.lingxing import LingxingRateLimited
+from .deadline import rate_limit_retry_seconds
 
 __all__ = [
     "Failed",
@@ -111,6 +113,9 @@ TRANSIENT_STATUSES = (429, 502, 503, 504)
 
 def is_transient(exc: BaseException) -> bool:
     """固定清单之外一律 False：不做前缀猜测，也不看异常文本。"""
+    if isinstance(exc, LingxingRateLimited):
+        # 领星限流不是当场重试类：classify 会转成 RateLimited，按 retry_after 回队尾。
+        return False
     if isinstance(exc, TRANSIENT_TYPES):
         return True
     return getattr(exc, "status", None) in TRANSIENT_STATUSES
@@ -119,15 +124,19 @@ def is_transient(exc: BaseException) -> bool:
 WINDOW_TYPES = (NoRunningWindow, CDPPortUnavailable, CDPSessionUnavailable)
 
 
-def classify(exc: BaseException) -> WindowNotReady | Transient | None:
+def classify(exc: BaseException) -> WindowNotReady | Transient | RateLimited | None:
     """沿 __cause__/__context__ 链按类型分类，窗口/登录优先于网络/超时。
 
     不按类型名或异常文本猜；调试端口不可用、没有运行中的窗口、页面要求重新登录
-    都由连接器抛专门子类。返回 None 表示不是回队尾类异常，由调用方按原异常处理。
+    都由连接器抛专门子类。领星限流（LingxingRateLimited）转成 RateLimited，
+    等待时长取 runtime.timing 的 429 回队尾间隔。返回 None 表示不是回队尾类异常，
+    由调用方按原异常处理。
     """
     if isinstance(exc, WindowNotReady):
         return exc
     if isinstance(exc, Transient):
+        return exc
+    if isinstance(exc, RateLimited):
         return exc
     pending = [exc]
     seen: set[int] = set()
@@ -139,6 +148,8 @@ def classify(exc: BaseException) -> WindowNotReady | Transient | None:
         seen.add(id(current))
         if isinstance(current, WINDOW_TYPES):
             return WindowNotReady(str(current))
+        if isinstance(current, LingxingRateLimited):
+            return RateLimited(str(current), rate_limit_retry_seconds())
         if transient is None and (isinstance(current, TRANSIENT_TYPES) or
                                   getattr(current, "status", None) in TRANSIENT_STATUSES):
             transient = current

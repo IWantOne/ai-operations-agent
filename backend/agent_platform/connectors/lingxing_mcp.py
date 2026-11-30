@@ -3,22 +3,27 @@
 - 官方远程 MCP 暴露 help/search/action 三个工具，业务能力在 action 后面：
   ``tools/call`` → ``{name: "action", arguments: {toolId, params}}``。
 - ``sellers()``：get_my_sids；``listings(sid, skus)``：erp_listing（精确 MSKU）。
+- 上游限流时 MCP 把 HTTP 状态和响应体写进一段纯文本
+  （``call failed, status: 429, response: {...}``），不是 JSON-RPC error，也不是业务 JSON；
+  这里还原成 ``LingxingRateLimited``（业务 JSON 里的业务码 429 同样），交框架按限流处理。
 - 返回统一的只读结构，供 FBA 补价校验；不写日志，不决定业务成功。
 """
 import json
+import re
 import urllib.error
 import urllib.request
 
-from .lingxing import LingxingError, MAX_BYTES
+from .lingxing import LINGXING_LIMITER, LingxingError, LingxingRateLimited, MAX_BYTES
 
 ACTION_TOOL = "action"
 MARKETPLACE_CODE = "regular_price_currency_code"
+PROVIDER_FAILURE = re.compile(r"call failed, status: (\d+), response: (.*)\Z", re.S)
 
 
 class LingxingMcpClient:
     auth = "mcp"
 
-    def __init__(self, url, key, timeout=30):
+    def __init__(self, url, key, timeout=30, max_concurrency=1, min_interval=0.0):
         if not url:
             raise ValueError("请先在「配置 → 工具 → 领星」填写 MCP 地址")
         if not key:
@@ -26,9 +31,14 @@ class LingxingMcpClient:
         self.url = url
         self.key = key
         self.timeout = timeout
+        LINGXING_LIMITER.configure(max_concurrency, min_interval)
         self._id = 0
 
     def call(self, tool_id, params):
+        with LINGXING_LIMITER.slot():
+            return self._call(tool_id, params)
+
+    def _call(self, tool_id, params):
         self._id += 1
         body = json.dumps({
             "jsonrpc": "2.0", "id": self._id, "method": "tools/call",
@@ -62,13 +72,22 @@ class LingxingMcpClient:
         try:
             payload = json.loads(text)
         except ValueError as exc:
-            raise LingxingError("领星 MCP 业务数据无法解析", body=text[:500]) from exc
+            failure = _provider_failure(text)
+            if failure is None:
+                raise LingxingError("领星 MCP 业务数据无法解析", body=text[:500]) from exc
+            status, detail = failure
+            message = f"领星 MCP 上游返回 HTTP {status}：{_message(detail)}".rstrip("：")
+            if status == 429:
+                raise LingxingRateLimited(message, status=status, body=detail) from exc
+            raise LingxingError(message, status=status, body=detail) from exc
         if not isinstance(payload, dict):
             raise LingxingError("领星 MCP 业务数据不是对象", body=payload)
-        if str(payload.get("code")) != "1" or payload.get("success") is False:
-            raise LingxingError(
-                f"领星 MCP 业务码 {payload.get('code')}：{payload.get('msg') or ''}".rstrip("："),
-                code=payload.get("code"), body=payload)
+        code = payload.get("code")
+        if str(code) != "1" or payload.get("success") is False:
+            message = f"领星 MCP 业务码 {code}：{payload.get('msg') or ''}".rstrip("：")
+            if str(code) == "429":
+                raise LingxingRateLimited(message, code=code, status=429, body=payload)
+            raise LingxingError(message, code=code, body=payload)
         return payload
 
     def sellers(self):
@@ -103,6 +122,25 @@ class LingxingMcpClient:
              "is_delete": row.get("is_delete"),
              "marketplace": row.get("marketplace_id") or row.get("marketplace")}
             for row in rows if isinstance(row, dict)]}
+
+
+def _provider_failure(text):
+    """``call failed, status: 429, response: {...}`` —— MCP 把上游 HTTP 失败写成纯文本。"""
+    matched = PROVIDER_FAILURE.match(text.strip())
+    if matched is None:
+        return None
+    status = int(matched.group(1))
+    raw = matched.group(2).strip()
+    try:
+        return status, json.loads(raw)
+    except ValueError:
+        return status, raw[:500]
+
+
+def _message(body):
+    if isinstance(body, dict):
+        return str(body.get("msg") or body.get("message") or "")
+    return ""
 
 
 def _currency(row):

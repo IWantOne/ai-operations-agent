@@ -6,8 +6,10 @@
 - 只抛原始异常 ``LingxingError``（带业务码、HTTP 状态和正文），不写日志。
 """
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -19,6 +21,45 @@ TOKEN_PATH = "/api/auth-server/oauth/access-token"
 MAX_BYTES = 12 * 1024 * 1024
 
 
+class LingxingLimiter:
+    """领星全局并发上限 + 最小调用间隔；API 与 MCP 共用同一把闸。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._semaphore = threading.BoundedSemaphore(1)
+        self._concurrency = 1
+        self._interval = 0.0
+        self._last = 0.0
+
+    def configure(self, max_concurrency=1, min_interval=0.0):
+        size = max(1, int(max_concurrency))
+        interval = max(0.0, float(min_interval))
+        with self._lock:
+            if size != self._concurrency:
+                self._semaphore = threading.BoundedSemaphore(size)
+                self._concurrency = size
+            self._interval = interval
+
+    @contextmanager
+    def slot(self):
+        with self._lock:
+            semaphore, interval = self._semaphore, self._interval
+        semaphore.acquire()
+        try:
+            with self._lock:
+                now = time.monotonic()
+                wait = max(0.0, self._last + interval - now)
+                self._last = now + wait
+            if wait:
+                time.sleep(wait)
+            yield
+        finally:
+            semaphore.release()
+
+
+LINGXING_LIMITER = LingxingLimiter()
+
+
 class LingxingError(RuntimeError):
     """领星调用失败。保留业务码、HTTP 状态和返回正文。"""
 
@@ -27,6 +68,14 @@ class LingxingError(RuntimeError):
         self.code = code
         self.status = status
         self.body = body
+
+
+class LingxingRateLimited(LingxingError):
+    """领星限流（MCP/API 业务码 429、API 3001008、MCP 上游 HTTP 429）：等一段时间再来，不当场重试。
+
+    只陈述被限流这一事实和原始证据，不决定等多久；等待时长由框架按
+    runtime.timing 的 429 回队尾间隔给定，并转成 framework.results.RateLimited。
+    """
 
 
 def _decode(raw):
@@ -71,13 +120,15 @@ def generate_sign(business, token, app_id, timestamp):
 class LingxingClient:
     auth = "lingxing"
 
-    def __init__(self, base_url, app_id, app_secret, timeout=30):
+    def __init__(self, base_url, app_id, app_secret, timeout=30,
+                 max_concurrency=1, min_interval=0.0):
         if not app_id or not app_secret:
             raise ValueError("请先在「配置 → 工具 → 领星」填写 App ID 和 App Secret")
         self.base_url = (base_url or BASE_URL).rstrip("/")
         self.app_id = app_id
         self.app_secret = app_secret
         self.timeout = timeout
+        LINGXING_LIMITER.configure(max_concurrency, min_interval)
         self._token = None
         self._expires_at = 0.0
 
@@ -130,6 +181,10 @@ class LingxingClient:
             "exact_search": 1, "is_delete": 0, "offset": 0, "length": 1000})
 
     def _send(self, request):
+        with LINGXING_LIMITER.slot():
+            return self._send_locked(request)
+
+    def _send_locked(self, request):
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw = response.read(MAX_BYTES + 1)
@@ -141,7 +196,7 @@ class LingxingClient:
                 code = payload.get("code")
                 if code is not None and str(code) not in ("0", "200"):
                     if str(code) == "3001008":
-                        raise LingxingError("领星限流（3001008）", code=code, body=payload)
+                        raise LingxingRateLimited("领星限流（3001008）", code=code, body=payload)
                     raise LingxingError(f"领星业务码 {code}", code=code, body=payload)
                 return payload
         except urllib.error.HTTPError as exc:
