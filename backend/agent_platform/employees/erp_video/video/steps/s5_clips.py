@@ -5,7 +5,9 @@
 依赖：scripts/video-platform-direct.py（poll / resume / fetch）
 
 等待上限来自时间配置 `video_generation_wait_seconds`；这里只负责按固定节拍读状态。
-平台停在提问或 422 时立即停下并保留原文，不猜、不重发。
+平台停在提问或 422 时立即停下并保留原文，不猜、不重发；唯一例外是用户已确认的
+S03 时长冲突（动画工具只支持 5/6/7/8/10 秒，用户要求“可以多不能少”），按 10 秒
+答复一次后继续轮询。
 """
 import asyncio
 import json
@@ -86,6 +88,27 @@ async def _nudge(ctx, task_id, folder, shop, conversation, missing, debug_port):
                          timeout=900, debug_port=debug_port)
 
 
+S03_DURATION_ANSWER = (
+    "Use 10 seconds for S03. Proceed to animate all nine scenes and assemble the preview."
+)
+
+
+def _asks_s03_duration(receipt):
+    """The animation tool's supported durations make S03's 9-second target impossible."""
+    text = _questions(receipt)
+    lowered = text.lower()
+    return "s03" in lowered and "8" in text and "10" in text and "seconds" in lowered
+
+
+async def _answer_s03_duration(ctx, task_id, folder, shop, conversation, debug_port):
+    message = folder / "answer-s03-10.txt"
+    message.write_text(S03_DURATION_ANSWER, encoding="utf-8")
+    return await _script(ctx, task_id, folder, "resume", shop, conversation,
+                         "direct-answer-s03-10.json",
+                         ["--message", str(message), "--operation-id", "answer-s03-10"],
+                         timeout=900, debug_port=debug_port)
+
+
 async def run(ctx, task):
     store = ctx.services.store
     conversation = str(task.get("conversationId") or "")
@@ -108,6 +131,8 @@ async def run(ctx, task):
     if end <= loop.time():
         raise Transient("等待生成超时：本轮剩余时间不足，回队尾继续")
     nudged = set()
+    answered_s03 = False
+    s03_grace = 0
     receipt = {}
     state = ""
 
@@ -128,6 +153,19 @@ async def run(ctx, task):
         if state == "REPAIR_REQUIRED":
             return {"ok": False, "reason": "平台要求定向修复：" + (_failures(receipt) or "未说明哪一镜")}
         if state == "AWAITING_ANSWER":
+            if not answered_s03 and _asks_s03_duration(receipt):
+                answered_s03 = True
+                answered = await _answer_s03_duration(
+                    ctx, task["task_id"], folder, shop, conversation, debug_port)
+                if answered is None:
+                    return {"ok": False, "reason": "S03 时长答复没有回执，不能确认平台已收到"}
+                await asyncio.sleep(5)
+                continue
+            if answered_s03 and _asks_s03_duration(receipt) and s03_grace < 3:
+                # 消息发出后平台可能还没消费完；给三轮短宽限，仍停在原问题才报失败。
+                s03_grace += 1
+                await asyncio.sleep(10)
+                continue
             return {"ok": False, "reason": "平台停下来提问，需人工答复后才继续：" + (_questions(receipt) or "未提供问题原文")}
         if state in {"NO_CONVERSATION", "FAILED"}:
             detail = str(receipt.get("reason") or receipt.get("error") or "")

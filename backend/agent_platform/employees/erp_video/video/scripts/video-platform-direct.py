@@ -505,6 +505,8 @@ def submit(args, api, config, outcome):
         "expectedEntityId": entity_id,
         "targetId": target,
         "roundToken": token,
+        # stage-all-frames 从 config 读审批帧；binding.json 里的副本只用于重启恢复。
+        "approvedFrames": approved,
     }
     outcome["entityId"] = entity_id
     outcome["targetId"] = target
