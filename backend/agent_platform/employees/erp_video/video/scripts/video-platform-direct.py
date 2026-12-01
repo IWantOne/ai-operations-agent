@@ -36,23 +36,61 @@ PROBE = (
 PAGE_SETTLE_SECONDS = 5
 # 后台打开 Creative Studio 会话要 1–2 分钟才能加载完；等页面就绪，不把“还在加载”当成失败。
 PAGE_LOAD_SECONDS = 180
-# 会话列表：只读每个会话的 id 与标题，提交后页面被换掉时用它把会话认回来。
-LIST_CONVERSATIONS = (
-    "(() => {"
-    "const seen = new Set(); const items = [];"
-    "for (const node of document.querySelectorAll("
-    "'a[href*=\"conversationId=\"], [data-conversation-id]')) {"
-    "const href = node.getAttribute('href') || '';"
-    "const raw = node.getAttribute('data-conversation-id') || href;"
-    "const match = String(raw).match(/conversationId=([^&#]+)/);"
-    "let id = match ? match[1] : (node.getAttribute('data-conversation-id') || '');"
-    "try { id = decodeURIComponent(id); } catch (ignored) {}"
-    "if (!id || seen.has(id)) continue; seen.add(id);"
-    "items.push({id: id, text: (node.textContent || '').trim().slice(0, 240)});"
-    "}"
-    "return JSON.stringify(items);"
-    "})()"
-)
+# 会话列表默认不渲染：先点“聊天导航”，再等列表浮层出现。列表项的会话 ID 不在 DOM
+# 属性里，页面自己的 ListConversations 响应由 ConversationsList 组件 props 承载。
+LIST_CONVERSATIONS = r"""
+(async () => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const itemNodes = () => Array.from(document.querySelectorAll('[data-testid="chat-list-item"]'));
+  const panel = () => document.querySelector('aside[aria-label="Navigation"]');
+  const listVisible = () => Boolean(panel() && panel().querySelector('[data-testid="chat-list-item"]'));
+  if (!listVisible()) {
+    const deadline = Date.now() + 30000;
+    let button = null;
+    while (Date.now() < deadline) {
+      button = document.querySelector(
+        'button[data-takt-id="crx_peggy_ui_list_open_conversations_list"]'
+      );
+      if (button) break;
+      await sleep(200);
+    }
+    if (!button) return JSON.stringify({ready: false, items: [], error: "LIST_BUTTON_MISSING"});
+    button.click();
+    const rendered = Date.now() + 15000;
+    while (Date.now() < rendered && !listVisible()) await sleep(100);
+  }
+  if (!listVisible()) return JSON.stringify({ready: false, items: [], error: "LIST_NOT_RENDERED"});
+  const fiberKey = (el) => Object.keys(el).find((name) => name.startsWith("__reactFiber"));
+  let conversations = null;
+  for (const el of itemNodes()) {
+    const key = fiberKey(el);
+    let fiber = key ? el[key] : null;
+    for (let depth = 0; fiber && depth < 15; depth++, fiber = fiber.return) {
+      const props = fiber.memoizedProps || {};
+      if (Array.isArray(props.conversations)) {
+        conversations = props.conversations;
+        break;
+      }
+    }
+    if (conversations) break;
+  }
+  if (!Array.isArray(conversations))
+    return JSON.stringify({ready: false, items: [], error: "LIST_PROPS_UNREADABLE"});
+  const items = [];
+  for (const conversation of conversations) {
+    const id = String(conversation.conversationId || "");
+    if (!id) continue;
+    items.push({
+      id: id,
+      text: String(conversation.displayName || conversation.projectName || ""),
+      timestamp: String(conversation.timestamp || ""),
+    });
+  }
+  return JSON.stringify({ready: true, items: items});
+})()
+"""
+# 2026-11-04 的 B0GCNLYFDW 旧工程由用户确认与本轮无关：不读取、不认领。
+IGNORED_CONVERSATION_IDS = frozenset({"gfpcuM4KveO4KEilEA=="})
 # 单张首帧上传要两百多次 CLI 往返，回问结果的窗口按它自己的耗时给。
 UPLOAD_SECONDS = 300
 # 开会话的消息发出去后，平台要一轮对话才落工程快照；会话 id 一出现就不再等。
@@ -133,7 +171,13 @@ def open_agent_page(config, api, conversation_id, target_id):
             detail = str(unresolved)
         page, detail = probe_page(config, target)
         if page.get("entityId") and "/creative-studio" in str(page.get("url") or ""):
-            return target, page, detail
+            # 页面壳已到不代表会话列表已渲染；列表默认折叠，先点“聊天导航”并等浮层项出现。
+            listed = conversation_list(config, target)
+            if listed.get("ready"):
+                return target, page, detail
+            detail = "CREATIVE_CONVERSATION_LIST_NOT_READY:" + str(
+                listed.get("error") or ""
+            )
         time.sleep(PAGE_SETTLE_SECONDS)
     if not target:
         target = target_id
@@ -255,8 +299,8 @@ def settled_start(config, api, request, output, timeout):
     return await_operation(api, config, request["operationId"], output, timeout, receipt)
 
 
-def exec_page(config, target_id, script):
-    """在店铺页面里跑一段只读脚本，拿它返回的 JSON 数组。"""
+def exec_script(config, target_id, script, timeout=30000):
+    """在店铺页面里跑一段只读脚本，拿它返回的 JSON 值；失败返回 None。"""
     try:
         completed = cli(
             config,
@@ -269,21 +313,28 @@ def exec_page(config, target_id, script):
                 "--script",
                 script,
                 "--timeout",
-                "30000",
+                str(int(timeout)),
             ],
         )
         envelope = json.loads(completed.stdout)
     except (subprocess.TimeoutExpired, json.JSONDecodeError):
-        return []
+        return None
     data = envelope.get("data") or {}
     if not envelope.get("ok") or not data.get("ok"):
-        return []
+        return None
     result = data.get("data") or {}
     try:
-        parsed = json.loads(result.get("result") or "[]")
+        return json.loads(result.get("result") or "null")
     except (TypeError, ValueError):
-        return []
-    return parsed if isinstance(parsed, list) else []
+        return None
+
+
+def conversation_list(config, target_id):
+    """打开会话列表并读取组件 props 里的会话 ID；读不到返回 ready=false。"""
+    result = exec_script(config, target_id, LIST_CONVERSATIONS, timeout=60000)
+    if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+        return {"ready": False, "items": [], "error": "LIST_UNREADABLE"}
+    return result
 
 
 def first_human_text(receipt):
@@ -321,11 +372,18 @@ def read_conversation(config, api, conversation_id):
     )
 
 
-def discover_conversation(config, api, target, asin, token, asset_ids, limit=20):
-    """只读列出会话，再按首条消息逐条核对；读不到就回队尾，不猜“没有”。"""
-    items = exec_page(config, target, LIST_CONVERSATIONS)
-    if not isinstance(items, list) or not items:
-        return {"state": "UNREADABLE", "reason": "LIST_EMPTY", "items": []}
+def discover_conversation(config, api, target, asin, token, asset_ids, limit=100):
+    """打开会话列表，按组件 props 的 conversationId 逐条核对首条消息。"""
+    listed = conversation_list(config, target)
+    if not listed.get("ready"):
+        return {"state": "UNREADABLE",
+                "reason": "LIST_UNREADABLE:" + str(listed.get("error") or ""),
+                "items": []}
+    raw = listed.get("items") or []
+    ignored = [item for item in raw
+               if str(item.get("id") or "") in IGNORED_CONVERSATION_IDS]
+    items = [item for item in raw
+             if str(item.get("id") or "") not in IGNORED_CONVERSATION_IDS]
     if len(items) > limit:
         return {"state": "UNREADABLE", "reason": f"LIST_TOO_LARGE:{len(items)}",
                 "items": items[:limit]}
@@ -341,10 +399,14 @@ def discover_conversation(config, api, target, asin, token, asset_ids, limit=20)
                     "reason": f"READ_FAILED:{conversation_id}:{type(exc).__name__}: {exc}",
                     "items": items[:limit]}
         if matches_submission(receipt, asin, token, asset_ids):
-            matches.append({"id": conversation_id, "text": str(item.get("text") or "")})
+            matches.append({
+                "id": conversation_id,
+                "text": str(item.get("text") or ""),
+                "timestamp": str(item.get("timestamp") or ""),
+            })
     if matches:
-        return {"state": "FOUND", "matches": matches, "items": items}
-    return {"state": "NONE", "items": items}
+        return {"state": "FOUND", "matches": matches, "items": items, "ignored": ignored}
+    return {"state": "NONE", "items": items, "ignored": ignored}
 
 
 def mark_unpersisted(api_start, operation, evidence):
@@ -518,6 +580,10 @@ def submit(args, api, config, outcome):
                     {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")[:200]}
                     for item in discovery.get("items") or []
                 ],
+                "ignored": [
+                    {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")[:200]}
+                    for item in discovery.get("ignored") or []
+                ],
             }
             for name in stale:
                 mark_unpersisted(api_start, name, evidence)
@@ -650,6 +716,10 @@ def submit(args, api, config, outcome):
                 "items": [
                     {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")[:200]}
                     for item in discovery.get("items") or []
+                ],
+                "ignored": [
+                    {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")[:200]}
+                    for item in discovery.get("ignored") or []
                 ],
             })
         outcome["state"] = "RETRY"
