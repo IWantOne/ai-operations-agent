@@ -25,14 +25,28 @@ def _skipped(collected):
     return "、".join(parts)
 
 
+PRICE_REASON_LIMIT = 3       # 明细原因里最多展开几类价格异常
+PRICE_MSKU_LIMIT = 20        # 每类原因下列几个 MSKU，其余只给数量
+
+
 def _blocked(collected):
-    """价格异常必须停下报告，不当作“无需调整”；其他业务跳过只在文案计数。"""
-    if collected["price_error"]:
-        reasons = collected.get("price_reasons") or [collected["price_reason"]]
-        shown = "；".join(reasons[:10])
-        more = f"；等 {len(reasons)} 条" if len(reasons) > 10 else ""
-        return Failed(f"价格来源异常 {collected['price_error']} 条（未算下架）：{shown}{more}")
-    return None
+    """价格异常必须停下报告，不当作“无需调整”。
+
+    按原因归组，原因只写一次，后面跟受影响的 MSKU；同类异常不重复整句。
+    """
+    if not collected["price_error"]:
+        return None
+    groups = {}
+    for msku, reason in collected.get("price_failed_items") or []:
+        groups.setdefault(reason or "缺少价格来源", []).append(msku)
+    parts = []
+    for reason, msukus in list(groups.items())[:PRICE_REASON_LIMIT]:
+        shown = "、".join(msukus[:PRICE_MSKU_LIMIT])
+        more = f" 等 {len(msukus)} 个" if len(msukus) > PRICE_MSKU_LIMIT else ""
+        parts.append(f"{reason} → {shown}{more}")
+    if len(groups) > PRICE_REASON_LIMIT:
+        parts.append(f"等 {len(groups)} 类原因")
+    return Failed(f"价格来源异常 {collected['price_error']} 条（未算下架）：" + "；".join(parts))
 
 
 async def _audit(item, ctx, marketplace):

@@ -6,15 +6,14 @@
 import json
 from datetime import datetime, timezone
 
-from ...framework.results import WindowNotReady
-from . import browser, markets, page, price, repository, rules
+from . import markets, page, price, repository, rules
 from .browser import evaluate
 
 MAX_PAGES = 40
 MAX_MARKETS = 20
 
 
-def item_of(marketplace_id, merchant, row, observed_at, evidence):
+def item_of(marketplace_id, merchant, row, observed_at, evidence, sid=""):
     currency = str(row.get("rmsCostCurrencyCode") or "")
     provided = row.get("rmsCostProvidedBy")
     low_confidence = row.get("isLowConfidenceAspCost")
@@ -23,7 +22,7 @@ def item_of(marketplace_id, merchant, row, observed_at, evidence):
     missing = recommendation is None and provided == "AMAZON" and low_confidence is True \
         and bool(evidence)
     return {
-        "merchant": merchant, "marketplace": marketplace_id,
+        "sid": str(sid or ""), "merchant": merchant, "marketplace": marketplace_id,
         "msku": row.get("msku"), "asin": row.get("asin"), "fnsku": row.get("fnsku"),
         "currency": currency,
         "amazonCostSummary": row,
@@ -89,52 +88,42 @@ def _merchant_for(catalog, market):
     return None
 
 
-async def collect(ctx, timing, erp):
-    """读成本页并按 rules 生成候选；返回本店铺可提交的业务键与失败原因。"""
+async def collect(ctx, timing, erp, origin, marketplace):
+    """读成本页并按 rules 生成候选；只处理本条明细自己的站点。
+
+    一条明细 = 一个（紫鸟账号, marketplaceId）；成本页目录里其它站点属于别的明细，
+    在这里一起读会把本店铺的 sid 拿去查别站的 MSKU（领星 0 行 / SP-API 404），
+    所以按目录 label 对照 marketplaceId 只留目标站点。
+    """
     store = ctx.services.store
     fresh = timing["fba_current_cost_max_age_seconds"]
     source_age = timing["fba_cost_source_max_age_seconds"]
-    origin = await browser.goto_cost(ctx)
     catalog = await evaluate(ctx, page.CATALOG)
+    targets = [entry for entry in catalog["marketplaces"]
+               if markets.MPIDS.get(markets.site_code(entry.get("label"))) == marketplace]
+    if len(targets) != 1:
+        return {"matched": False, "markets": len(catalog["marketplaces"]), "rows": 0,
+                "candidates": 0, "prepared": [], "readback_only": 0, "existing": 0,
+                "delisted": 0, "no_price": 0, "no_price_skus": [], "price_error": 0,
+                "other": 0, "price_failed_items": [],
+                "b2b": 0, "reason": "", "skipped": 0,
+                "added": 0}
+    site = markets.SITES[marketplace]
     rows_total = added = 0
-    readback_only = blocked = 0
+    readback_only = blocked = existing = delisted = no_price = price_error = other = 0
     prepared = []
     price_failed = []
+    no_price_skus = []
+    b2b = 0
     blocked_reasons = []
     skipped_markets = []
     planned = []
-    for entry in catalog["marketplaces"][:MAX_MARKETS]:
+    for entry in targets:
         market = entry
-        if market["id"] != catalog.get("current"):
-            if len(market["merchants"]) != 1:
-                skipped_markets.append({"marketplace": market["id"],
-                                        "reason": "同站点有多个商户，需要先在该站点唯一选中"})
-                continue
-            try:
-                await browser.select_market(ctx, market["id"])
-            except WindowNotReady:
-                raise
-            except Exception as exc:
-                skipped_markets.append({"marketplace": market["id"],
-                                        "reason": f"站点未切换：{str(exc)[:80]}"})
-                continue
-            catalog = await evaluate(ctx, page.CATALOG)
-            market = next((item for item in catalog["marketplaces"]
-                           if item["id"] == entry["id"]), entry)
         merchant = _merchant_for(catalog, market)
         if not merchant:
             skipped_markets.append({"marketplace": market["id"],
                                     "reason": "同站点有多个商户，需要先唯一选中"})
-            continue
-        try:
-            await evaluate(ctx, page.SCOPE.replace("__INPUT__", json.dumps({
-                "marketplaceId": market["id"], "merchantId": merchant})))
-        except WindowNotReady:
-            raise
-        except Exception as exc:
-            skipped_markets.append(
-                {"marketplace": market["id"],
-                 "reason": f"页面范围校验未通过：{str(exc)[:80]}"})
             continue
         observed_at = datetime.now(timezone.utc).isoformat()
         data = await evaluate(ctx, page.SUMMARY.replace("__INPUT__", json.dumps({
@@ -144,13 +133,13 @@ async def collect(ctx, timing, erp):
                     f"inventoryCostSummary?marketplaceId={market['id']}"
                     f"&merchantCustomerId={merchant}&costValueSource=AMAZON"
                     f"&status=NO_UPDATE_REQUESTED&observedAt={observed_at}")
-        site = markets.site_code(market.get("label"))
         market_candidates = []
         for row in data.get("items") or []:
             if not row.get("fnsku"):
                 continue
             rows_total += 1
-            item = item_of(market["id"], merchant, row, observed_at, evidence)
+            item = item_of(market["id"], merchant, row, observed_at, evidence,
+                           sid=getattr(ctx.item, "sid", ""))
             if repository.attempt_exists(store, merchant, market["id"], item["fnsku"]):
                 decision = {"businessKey": rules.business_key(
                     merchant, market["id"], item["fnsku"]),
@@ -158,6 +147,7 @@ async def collect(ctx, timing, erp):
                     "reason": "已有提交记录，只回查"}
                 added += _upsert(store, item, decision, observed_at)
                 readback_only += 1
+                blocked += 1
                 continue
             observe(store, item)
             market_candidates.append(item)
@@ -165,16 +155,26 @@ async def collect(ctx, timing, erp):
                      for item in market_candidates}
         needs = [item for item in market_candidates
                  if proposals[item["fnsku"]].get("state") == "NEEDS_PRICE_SOURCE"]
+        ctx.step("price")
         if needs:
             listings = await price.lookup_many(ctx, erp(), merchant, site, needs)
             for item in needs:
-                listing, price_reason = listings.get(item["fnsku"], (None, ""))
+                listing, price_reason, price_not_found, price_no_price = listings.get(
+                    item["fnsku"], (None, "", False, False))
                 if listing:
                     item["listingPrice"] = listing
+                    if listing.get("priceBasis") == "B2B":
+                        b2b += 1
+                        ctx.log("fba_price_b2b", {"fnsku": item["fnsku"],
+                                                  "msku": item.get("msku"),
+                                                  "price": listing.get("price"),
+                                                  "currency": listing.get("currency")})
                     proposals[item["fnsku"]] = rules.plan(item, max_source_age=source_age)
                 elif price_reason:
                     proposals[item["fnsku"]] = {**proposals[item["fnsku"]],
-                                                "reason": price_reason}
+                                                "reason": price_reason,
+                                                "priceNotFound": price_not_found,
+                                                "priceNoPrice": price_no_price}
         for item in market_candidates:
             key = rules.business_key(merchant, market["id"], item["fnsku"])
             decision = rules.checked_candidate(
@@ -190,17 +190,38 @@ async def collect(ctx, timing, erp):
                     "candidate": decision.get("candidate")})
             else:
                 blocked += 1
-                if decision.get("state") == "NEEDS_PRICE_SOURCE":
-                    price_failed.append((key, decision.get("reason") or "缺少价格来源"))
+                state = decision.get("state")
+                reason = decision.get("reason") or state or ""
+                if state == "NEEDS_PRICE_SOURCE":
+                    if decision.get("priceNotFound"):
+                        delisted += 1
+                    elif decision.get("priceNoPrice"):
+                        # 两侧都明确“没有可用售价”：不算失败，计数并列 SKU。
+                        no_price += 1
+                        no_price_skus.append(item.get("msku") or item["fnsku"])
+                    else:
+                        price_error += 1
+                        price_failed.append((str(item.get("msku") or item["fnsku"]),
+                                             reason or "缺少价格来源"))
+                elif state == "EXCLUDED_BY_SKILL" and reason in ("已有成本申请或争议", "已有成本申请"):
+                    existing += 1
+                    blocked_reasons.append(reason)
                 else:
-                    blocked_reasons.append(decision.get("reason") or decision.get("state") or "")
+                    other += 1
+                    blocked_reasons.append(reason)
     ctx.log("fba_audited", {"shop": ctx.shop_id, "markets": len(catalog["marketplaces"]),
                             "rows": rows_total, "prepared": len(prepared),
                             "blocked": blocked, "readback_only": readback_only,
-                            "added": added, "skippedMarkets": skipped_markets[:20]})
-    return {"markets": len(catalog["marketplaces"]), "rows": rows_total,
+                            "existing": existing, "delisted": delisted,
+                            "no_price": no_price, "no_price_skus": no_price_skus[:40],
+                            "price_error": price_error, "other": other,
+                            "added": added, "b2b": b2b, "skippedMarkets": skipped_markets[:20]})
+    return {"matched": True, "markets": len(targets), "rows": rows_total,
             "candidates": len(planned), "prepared": prepared,
-            "readback_only": readback_only, "price_failed": len(price_failed),
-            "price_reason": price_failed[0][1] if price_failed else "",
+            "readback_only": readback_only, "existing": existing,
+            "delisted": delisted, "no_price": no_price, "no_price_skus": no_price_skus,
+            "price_error": price_error, "other": other,
+            "price_failed_items": price_failed,
+            "b2b": b2b,
             "reason": blocked_reasons[0] if blocked_reasons else "",
             "skipped": len(skipped_markets), "added": added}

@@ -630,6 +630,30 @@ def test_run_price_error_is_failed_not_delisted(store, monkeypatch):
     assert "未算下架" in result.reason and "403" in result.reason
 
 
+def test_run_price_error_lists_msku_once_per_reason(store, monkeypatch):
+    """同类价格异常只写一次原因，后面列受影响 MSKU；不重复整句。"""
+    async def error(ctx, erp, merchant, site, items):
+        return {item["fnsku"]: (None, "SP-API 404：Listing 不存在", False, False)
+                for item in items}
+
+    monkeypatch.setattr(audit_module.price, "lookup_many", error)
+    monkeypatch.setattr(run_module, "_client", lambda ctx: FakeErp(b""))
+    rows = []
+    for index in (1, 2, 3):
+        row = cost_row()
+        row.update({"fnsku": f"F{index}", "msku": f"SKU-{index}", "asin": f"A{index}",
+                    "isLowConfidenceAspCost": True})
+        rows.append(row)
+    fake = FakePage(rows[0], None)
+    fake.rows = rows
+    ctx = make_ctx(store, fake)
+    result = asyncio.run(run_module.run(ctx.item, ctx))
+    assert isinstance(result, Failed), getattr(result, "reason", result)
+    assert result.reason.count("SP-API 404：Listing 不存在") == 1
+    for index in (1, 2, 3):
+        assert f"SKU-{index}" in result.reason
+
+
 def test_sp_api_lookup_returns_listing(store):
     item = {"merchant": "amzn1.merchant.o.M1", "marketplace": "ATVPDKIKX0DER",
             "msku": "SKU-1", "asin": "A1", "fnsku": "F1", "currency": "USD"}
