@@ -273,6 +273,18 @@ CREATE TABLE IF NOT EXISTS fba_cost_attempt (
 
 CREATE INDEX IF NOT EXISTS fba_cost_attempt_batch ON fba_cost_attempt(batch_id);
 
+-- 每个（紫鸟账号, 站点）最近一次核价的日期与结果：拉取只为“今天还没核过”的站点生成明细，
+-- 上次失败的等人工重跑（框架：失败/需人工是终态，不自动重跑）。
+CREATE TABLE IF NOT EXISTS fba_cost_audit_day (
+    id BIGSERIAL PRIMARY KEY,
+    account TEXT NOT NULL,
+    marketplace TEXT NOT NULL,
+    audited_on TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT '',
+    updated_at DOUBLE PRECISION NOT NULL,
+    UNIQUE(account, marketplace)
+);
+
 CREATE TABLE IF NOT EXISTS store_binding (
     sid TEXT PRIMARY KEY,
     brand TEXT NOT NULL DEFAULT '',

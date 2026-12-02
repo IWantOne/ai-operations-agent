@@ -1,19 +1,57 @@
 """FBA 成本台账：候选、历史下限、批次与尝试的唯一读写入口。"""
+from datetime import datetime, timedelta, timezone
 import hashlib
 import time
+
+# 中国没有夏令时，用固定偏移而不是 zoneinfo：服务端的 Python 不带 tzdata 时，
+# ZoneInfo("Asia/Shanghai") 会在导入阶段抛 ZoneInfoNotFoundError，整个员工被跳过。
+SHANGHAI = timezone(timedelta(hours=8), "Asia/Shanghai")
+
+
+def today():
+    """核价日期：统一按北京时间算一天。"""
+    return datetime.now(SHANGHAI).date().isoformat()
 
 
 def business_key(merchant, marketplace, fnsku):
     return hashlib.sha256("|".join((str(merchant), str(marketplace), str(fnsku))).encode()).hexdigest()
 
 
-def amazon_accounts(store):
-    """启用的亚马逊紫鸟账号：每个账号一个代表 sid（该账号下最小正数 sid）。"""
+def audit_days(store):
+    """全部账号站点最近一次核价：键是 (紫鸟账号, marketplaceId)。"""
+    return {(str(row["account"]), str(row["marketplace"])): row for row in store.all(
+        "SELECT account, marketplace, audited_on, result FROM fba_cost_audit_day")}
+
+
+def mark_audited(store, account, marketplace, day, result):
+    """记一次核价；同一账号站点只留最近一次。result 用框架结果词 SUCCEEDED/FAILED/NEEDS_REVIEW。"""
+    values = {"audited_on": str(day), "result": str(result), "updated_at": time.time()}
+    existing = store.one(
+        "SELECT id FROM fba_cost_audit_day WHERE account=? AND marketplace=?",
+        (str(account), str(marketplace)))
+    if existing:
+        store.update("fba_cost_audit_day", existing["id"], **values)
+    else:
+        store.insert("fba_cost_audit_day", {
+            "account": str(account), "marketplace": str(marketplace), **values})
+
+
+def amazon_bindings(store):
+    """启用的亚马逊紫鸟账号下的全部正数 sid，逐个接到智易飞目录的 marketplace_id。
+
+    一个 ``(account, marketplace_id)`` 可能对应多条 sid；调用方按 marketplace_id
+    去重后每个账号每个站点只生成一条明细。``marketplace`` 为空表示该 sid 在
+    ``sid_link``/``amazon_store`` 里查不到站点，由调用方记原因后跳过，不回退账号平台。
+    """
     return store.all(
-        "SELECT b.browser_id AS account, MIN(CAST(b.sid AS INTEGER)) AS sid "
-        "FROM store_binding b JOIN store_info i ON i.shop_id=b.browser_id "
+        "SELECT b.browser_id AS account, CAST(b.sid AS INTEGER) AS sid, "
+        "s.marketplace_id AS marketplace, s.marketplace AS marketplace_name "
+        "FROM store_binding b "
+        "JOIN store_info i ON i.shop_id=b.browser_id "
+        "LEFT JOIN sid_link l ON CAST(l.positive_sid AS INTEGER)=CAST(b.sid AS INTEGER) "
+        "LEFT JOIN amazon_store s ON s.sid=l.negative_sid "
         "WHERE i.expired=0 AND i.platform LIKE '亚马逊%' AND CAST(b.sid AS INTEGER)>0 "
-        "GROUP BY b.browser_id ORDER BY b.browser_id")
+        "ORDER BY b.browser_id, CAST(b.sid AS INTEGER)")
 
 
 def upsert_candidate(store, values):

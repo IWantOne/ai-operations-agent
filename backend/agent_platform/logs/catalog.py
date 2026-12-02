@@ -40,6 +40,7 @@ GROUPS = [
         "claim_writeback": "Case 回填完成", "claim_writeback_failed": "Case 回填失败"}),
     ("execution_log", "execution", "fba", "", {
         "fba_audited": "FBA 成本核查完成", "fba_candidate_prepared": "FBA 成本候选已准备",
+        "fba_pull_skipped": "FBA 拉取跳过已核站点",
         "fba_candidate_excluded": "FBA 候选被排除", "fba_batch_reserved": "FBA 提交批次已预留",
         "fba_batch_started": "FBA 提交批次已开始", "fba_batch_uploaded": "FBA 提交批次已上传",
         "fba_batch_verified": "FBA 提交批次已回读", "fba_batch_failed": "FBA 提交批次失败",

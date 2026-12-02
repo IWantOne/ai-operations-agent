@@ -22,7 +22,7 @@ LOG_TABLES = frozenset({"system_log", "execution_log", "runtime_log", "tool_call
 TABLES = LOG_TABLES | {"store_info", "feedback_case", "feedback_case_run", "erp_video_requirement",
                        "claim_case", "claim_attachment", "claim_event", "claim_case_run",
                        "fba_cost_candidate", "fba_cost_observation", "fba_cost_batch",
-                       "fba_cost_attempt", "store_binding", "sid_link", "amazon_store",
+                       "fba_cost_attempt", "fba_cost_audit_day", "store_binding", "sid_link", "amazon_store",
                        "video_asset", "video_storyboard", "resource_info", "resource_lease",
                        "detail_task", "detail_run", "pull_run"}
 
