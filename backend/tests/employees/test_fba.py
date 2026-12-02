@@ -654,6 +654,17 @@ def test_run_price_error_lists_msku_once_per_reason(store, monkeypatch):
         assert f"SKU-{index}" in result.reason
 
 
+def test_blocked_message_caps_msku_list():
+    """同类原因最多列 20 个 MSKU，其余只给数量。"""
+    collected = {"price_error": 25,
+                 "price_failed_items": [(f"SKU-{i}", "SP-API 404：Listing 不存在")
+                                        for i in range(25)]}
+    result = run_module._blocked(collected)
+    assert result.reason.count("SP-API 404：Listing 不存在") == 1
+    assert "SKU-0" in result.reason and "SKU-20" not in result.reason
+    assert "等 25 个" in result.reason
+
+
 def test_sp_api_lookup_returns_listing(store):
     item = {"merchant": "amzn1.merchant.o.M1", "marketplace": "ATVPDKIKX0DER",
             "msku": "SKU-1", "asin": "A1", "fnsku": "F1", "currency": "USD"}
