@@ -1,10 +1,10 @@
 # FBA 明细稳定键 + 每日重开（2026-12-02）
 
-- 当前状态：代码已实现；**清理已于 2026-12-02 17:35 对线上库执行**（不停服），旧格式 3958 条明细 + 18388 条批次已删；服务仍在跑旧代码，未 commit/push/deploy。
+- 当前状态：代码已提交并推送 dev（`46559de` 代码、`5e11856` 文档）；2026-12-02 17:43 重启成功，17:45 触发 pull：**543 条新 key 明细全部生成**，`fba_cost_audit_day` 已建表并有写入。
 - 已改文件：`employees/fba/pull.py`（business_key 去日期、按 `fba_cost_audit_day` 跳过）、`employees/fba/run.py`（终态写核价日期）、`employees/fba/repository.py`（today/audit_days/mark_audited）、`database/{sqlite,postgresql}/schema.sql`（新表）、`database/store.py`（TABLES）、`logs/catalog.py`（`fba_pull_skipped`）、`tests/employees/test_fba.py`、`verification/fba_cleanup_legacy_details.py`（新脚本）。
-- 未完成：新代码还没部署/重启；`fba_cost_audit_day` 表要等重启时由 schema 建出；第一次新 key pull 未跑。
-- 下一步：部署并重启 → 触发/等下一次 pull → 预期重建约 543 条 `audit:{账号}:{站点}` 明细。
-- 待你决定：无（失败站点不每日重发、SUCCEEDED 一起删，均已按你的确认保留现状）。
+- 未完成：队列里 500+ 条明细还在按窗口并发逐步跑，最终成功/失败比例要等跑完。
+- 下一步：等队列跑完看失败分布；若有新问题按 failed-then-fix 修。
+- 待你决定：无。
 
 ## 1. 行为变化
 
@@ -116,12 +116,21 @@ python verification/fba_cleanup_legacy_details.py --apply            # 不停服
 | fba `detail_task` | 0 条 |
 | 其他员工明细 | claims 159、claims_followup 129、erp_video 6、feedback 86（清理时点，未受影响） |
 | `detail_run` 总数 | 2025，孤儿 0 |
-| `fba_cost_audit_day` | 尚不存在（等重启时由 schema 建） |
+| `fba_cost_audit_day` | 清理时尚未存在；重启后由 schema 建出，首轮 run 已写入 17 条 |
 
 删除前清单留档：`docs/handoff/2026-12-02-fba-legacy-details-deleted.csv`（id / business_key / status / sid / updated_at）。
 
-## 8. 结论与待办
+## 8. 重启与首轮 pull（2026-12-02 17:43–17:47）
+
+- `deploy/restart.ps1` 成功：旧后端优雅停止，Vite 5173 与新后端 8765 均重新监听，`/api/session` 正常。
+- 17:45 触发 `action=pull employee=fba`：`SUCCEEDED`，`拉到 543 条（新增 543，重新入队 0，已在队列 0）`。
+- 核对：fba `detail_task` **543 条**，旧格式 **0 条**，543 个不同 key；样例 `audit:26813524157477:A13V1IB3VIYZZH`。
+- `fba_cost_audit_day` 已建表；17:47 时已有 17 条写入（14 SUCCEEDED / 3 FAILED），证明 run 的终态写入生效。
+- 重启后到核对时，`execution_log` / `system_log` / `runtime_log` / `tool_call_log` 无 ERROR/WARN。
+- 3 条失败均为既有价格来源问题（智易飞未取到售价 + SP-API 404），不是本次改动引入。
+
+## 9. 结论
 
 - 失败站点不每天重发 Item：按你的确认保留现状（框架：失败/需人工不自动重跑）。
 - 清理包含 SUCCEEDED：按你的确认全删。
-- 现在线上 FBA 明细为 0；**当前进程仍是旧代码**，部署重启前若触发 pull 还会生成旧 key。重启后 `fba_cost_audit_day` 建表，第一次 pull 会一次性重建约 543 条 `audit:{账号}:{站点}`。
+- 稳定键、每日重开、新表写入均已在线上验证；剩余只是队列逐条跑完。
